@@ -95,3 +95,9 @@ disabled_globs = []
 # for hovers and completions by itself, so they are off until you turn them on.
 hover = false
 completion = false
+
+[usage]
+# A local record of every model request: provider, model, task, token counts the service reported,
+# latency and the cost computed from the optional `price_*` keys of the provider. It never holds any
+# text: no prompt, no answer, no path. `kellu usage` reads it. `ledger = false` keeps nothing.
+ledger = true

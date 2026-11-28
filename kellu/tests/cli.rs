@@ -510,3 +510,73 @@ fn keys_fail_clearly_without_secret_tool() {
         text(&out.stderr)
     );
 }
+
+#[test]
+fn config_show_lists_prices_in_the_services_unit_or_says_there_are_none() {
+    let home = TempDir::new().unwrap();
+    let none = text(&kellu(&["config", "show"], home.path(), home.path()).stdout);
+    assert!(none.contains("prices: none set"), "{none}");
+    assert!(none.contains("usage record: on"), "{none}");
+
+    user_config(
+        home.path(),
+        "[providers.local]\nkind = \"openai_compat\"\nbase_url = \"http://localhost:11434/v1\"\nmodel = \"llama\"\ntimeout_s = 120\nprice_unit = \"credits\"\nprice_input_per_mtok = 0.5\nprice_output_per_mtok = 2\n",
+        0o600,
+    );
+    let shown = text(&kellu(&["config", "show"], home.path(), home.path()).stdout);
+    assert!(
+        shown.contains(
+            "local         0.50 per million prompt tokens, 2.00 per million answer tokens (credits)"
+        ),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_price_without_its_unit_is_rejected_by_the_real_binary() {
+    let home = TempDir::new().unwrap();
+    user_config(
+        home.path(),
+        "[providers.local]\nkind = \"openai_compat\"\nbase_url = \"http://localhost:11434/v1\"\nmodel = \"llama\"\ntimeout_s = 120\nprice_input_per_mtok = 0.5\n",
+        0o600,
+    );
+    let out = kellu(&["config", "check"], home.path(), home.path());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("go together"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn usage_reads_the_record_in_the_state_directory_of_the_real_binary() {
+    let home = TempDir::new().unwrap();
+    let state = home.path().join(".local/state/kellu");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = state.join("usage.tsv");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fs::write(
+        &file,
+        format!("v1\t{now}\tlocal\tllama\tcode\t2000\t300\t90\tok\t1100\tcredits\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let out = kellu(&["usage"], home.path(), home.path());
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let shown = text(&out.stdout);
+    assert!(shown.contains("2000 prompt + 300 answer"), "{shown}");
+    assert!(shown.contains("cost 0.0011 credits"), "{shown}");
+
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+    let out = kellu(&["usage"], home.path(), home.path());
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a record others can write is not trusted"
+    );
+}

@@ -349,7 +349,7 @@ impl Assistant {
         let hit = self.cache.lock().ok().and_then(|mut cache| cache.get(&key));
         if let Some(answer) = hit {
             log::debug!("assist: {name}: answered from the cache, no provider called");
-            self.router.note_cache_hit(estimate_request(request));
+            self.router.note_cache_hit(task, estimate_request(request));
             return Ok(answer);
         }
         let response = self.router.chat(task, request)?;

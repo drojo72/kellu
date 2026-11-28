@@ -123,7 +123,7 @@ fn format_line(
 
 /// An append-only file that rotates by size and is always opened privately (0600, no symlinks).
 #[derive(Debug)]
-struct RotatingFile {
+pub(crate) struct RotatingFile {
     path: PathBuf,
     max_bytes: u64,
     backups: u32,
@@ -132,7 +132,7 @@ struct RotatingFile {
 }
 
 impl RotatingFile {
-    fn open(path: PathBuf, max_bytes: u64, backups: u32) -> Result<Self> {
+    pub(crate) fn open(path: PathBuf, max_bytes: u64, backups: u32) -> Result<Self> {
         let file = paths::open_private_append(&path, false)?;
         let size = file.metadata().map_err(|e| KelluError::io(&path, e))?.len();
         Ok(Self {
@@ -144,7 +144,7 @@ impl RotatingFile {
         })
     }
 
-    fn numbered(&self, n: u32) -> PathBuf {
+    pub(crate) fn numbered(&self, n: u32) -> PathBuf {
         let mut name = self.path.as_os_str().to_owned();
         name.push(format!(".{n}"));
         PathBuf::from(name)
@@ -168,7 +168,7 @@ impl RotatingFile {
         Ok(())
     }
 
-    fn write_line(&mut self, line: &str) -> Result<()> {
+    pub(crate) fn write_line(&mut self, line: &str) -> Result<()> {
         let len = line.len() as u64;
         if self.size > 0 && self.size.saturating_add(len) > self.max_bytes {
             self.rotate()?;

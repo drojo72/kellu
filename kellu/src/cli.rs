@@ -17,7 +17,7 @@ use secrecy::SecretString;
 
 use kellu_frontends::theme::Theme;
 
-use crate::{ai_cmd, doctor, frontends_cmd, input, keys, providers_cmd, tools_cmd};
+use crate::{ai_cmd, doctor, frontends_cmd, input, keys, providers_cmd, tools_cmd, usage_cmd};
 
 /// Success.
 pub const EXIT_OK: u8 = 0;
@@ -60,6 +60,12 @@ enum Command {
     Ai {
         #[command(subcommand)]
         action: AiAction,
+    },
+    /// Show what was spent: tokens and cost by day and by provider/model, from the local record
+    Usage {
+        /// How many days back to show
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=3650))]
+        days: u32,
     },
     /// Chat in the terminal (also what plain `kellu` does when run in a terminal)
     Chat,
@@ -161,6 +167,10 @@ pub struct Services {
     pub home: Box<dyn Fn() -> kellu_common::Result<std::path::PathBuf>>,
     /// Where the flag file of `kellu ai off` lives. Resolving it creates nothing.
     pub ai_flag: Box<dyn Fn() -> kellu_common::Result<std::path::PathBuf>>,
+    /// The state directory (the usage record lives there). Resolving it creates nothing.
+    pub state_dir: Box<dyn Fn() -> kellu_common::Result<std::path::PathBuf>>,
+    /// Seconds since the Unix epoch.
+    pub wall_clock: kellu_core::ledger::WallClock,
 }
 
 impl Services {
@@ -208,6 +218,8 @@ impl Services {
             ai_flag: Box::new(|| {
                 kellu_common::paths::state_dir().map(|dir| dir.join(kellu_core::switch::FLAG_FILE))
             }),
+            state_dir: Box::new(kellu_common::paths::state_dir),
+            wall_clock: kellu_core::ledger::system_clock(),
         }
     }
 }
@@ -279,6 +291,32 @@ fn config_show(out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             ),
         );
     }
+    let priced: Vec<String> = config
+        .providers()
+        .keys()
+        .filter_map(|name| {
+            config.price(name).map(|price| {
+                format!(
+                    "  {name:<13} {} per million prompt tokens, {} per million answer tokens ({})",
+                    kellu_core::ledger::format_micro(
+                        (price.input_per_mtok * 1_000_000.0).ceil() as u64
+                    ),
+                    kellu_core::ledger::format_micro(
+                        (price.output_per_mtok * 1_000_000.0).ceil() as u64
+                    ),
+                    kellu_common::text::strip_control_chars(&price.unit)
+                )
+            })
+        })
+        .collect();
+    if priced.is_empty() {
+        say(out, "prices: none set (costs are shown as unknown)");
+    } else {
+        say(out, "prices:");
+        for line in priced {
+            say(out, &line);
+        }
+    }
     say(out, "routes:");
     for (task, route) in config.routing() {
         let chain: Vec<_> = route.chain().collect();
@@ -298,6 +336,13 @@ fn config_show(out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             if config.ai().enabled { "on" } else { "off" },
             config.ai().disabled_languages.len(),
             config.ai().disabled_globs.len()
+        ),
+    );
+    say(
+        out,
+        &format!(
+            "usage record: {}; `kellu usage` shows it",
+            if config.usage().ledger { "on" } else { "off" }
         ),
     );
     EXIT_OK
@@ -386,6 +431,7 @@ where
             AiAction::On => ai_cmd::on(services, out, err),
             AiAction::Off => ai_cmd::off(services, out, err),
         },
+        Command::Usage { days } => usage_cmd::show(services, days, out, err),
         Command::Tools => tools_cmd::list(out, err),
         Command::Chat => frontends_cmd::chat(services, out, err),
         Command::Lsp => frontends_cmd::lsp(services, out, err),
@@ -408,6 +454,9 @@ mod tests {
     use secrecy::ExposeSecret;
 
     use super::*;
+
+    /// The fake wall clock of the tests: 2023-11-14.
+    const NOW: i64 = 1_700_000_000;
 
     /// `(keyring_name asked for, secret found)` per provider call.
     type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
@@ -500,10 +549,8 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (vault_store, seen_for_builder) = (Arc::clone(&store), Arc::clone(&seen));
         let flag_dir = tempfile::tempdir().unwrap();
-        let flag = flag_dir
-            .path()
-            .join("state")
-            .join(kellu_core::switch::FLAG_FILE);
+        let state = flag_dir.path().join("state");
+        let flag = state.join(kellu_core::switch::FLAG_FILE);
         let services = Services {
             vault: Box::new(move || Ok(Vault::new(Arc::clone(&vault_store) as Arc<_>))),
             read_secret: Box::new(move |_, _| Ok(SecretString::from(typed.to_owned()))),
@@ -521,6 +568,8 @@ mod tests {
             interactive: Box::new(|| false),
             home: Box::new(|| Ok(std::path::PathBuf::from("/nonexistent/kellu-home"))),
             ai_flag: Box::new(move || Ok(flag.clone())),
+            state_dir: Box::new(move || Ok(state.clone())),
+            wall_clock: Arc::new(|| NOW),
         };
         Harness {
             store,
@@ -859,5 +908,158 @@ mod tests {
         let (code, out, _) = run_args(&h, &["lsp"]);
         assert_eq!(code, EXIT_ERROR);
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    // ------------------------------------------------------------ kellu usage
+
+    fn state_of(h: &Harness) -> std::path::PathBuf {
+        h.flag_dir.path().join("state")
+    }
+
+    fn seed(h: &Harness, entries: &[kellu_core::ledger::Entry]) {
+        let ledger = kellu_core::ledger::Ledger::open(&state_of(h), Arc::new(|| NOW)).unwrap();
+        for entry in entries {
+            ledger.record(entry).unwrap();
+        }
+    }
+
+    fn priced_entry(ts: i64, provider: &str, cost: Option<u64>) -> kellu_core::ledger::Entry {
+        kellu_core::ledger::Entry {
+            ts,
+            provider: provider.to_owned(),
+            model: "m".to_owned(),
+            task: "code".to_owned(),
+            prompt: Some(1000),
+            completion: Some(100),
+            latency_ms: 80,
+            outcome: kellu_core::ledger::Outcome::Answered,
+            cost_micro: cost,
+            unit: cost.map(|_| "USD".to_owned()),
+        }
+    }
+
+    #[test]
+    fn usage_with_no_record_says_so_and_creates_nothing() {
+        let h = harness(&[], "x");
+        let (code, out, err) = run_args(&h, &["usage"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            out.contains("no model requests in the last 30 day(s)"),
+            "{out}"
+        );
+        assert!(!state_of(&h).exists(), "reading must not create the record");
+    }
+
+    #[test]
+    fn usage_shows_days_models_and_costs_in_the_services_unit() {
+        let h = harness(&[], "x");
+        seed(
+            &h,
+            &[
+                priced_entry(NOW - 100, "a", Some(1_500_000)),
+                priced_entry(NOW - 50, "b", None),
+                priced_entry(NOW - 40 * 86_400, "a", Some(9_000_000)),
+            ],
+        );
+        let (code, out, err) = run_args(&h, &["usage"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            out.contains("2 request(s), 2000 prompt + 200 answer"),
+            "{out}"
+        );
+        assert!(out.contains("2023-11-14"), "{out}");
+        assert!(out.contains("a/m"), "{out}");
+        assert!(out.contains("cost 1.50 USD"), "{out}");
+        assert!(out.contains("without a price"), "{out}");
+        assert!(
+            !out.contains("9.00"),
+            "the old entry is outside 30 days: {out}"
+        );
+        let (_, wide, _) = run_args(&h, &["usage", "--days", "90"]);
+        assert!(wide.contains("10.50 USD"), "{wide}");
+    }
+
+    #[test]
+    fn usage_rejects_a_silly_window() {
+        let h = harness(&[], "x");
+        for days in ["0", "-1", "99999", "many"] {
+            let (code, _, _) = run_args(&h, &["usage", "--days", days]);
+            assert_eq!(code, 2, "--days {days}");
+        }
+    }
+
+    #[test]
+    fn a_chat_leaves_a_record_without_any_text() {
+        let mut h = harness(&[], "x");
+        feed(&mut h, b"my private question\n/exit\n");
+        let (code, _, err) = run_args(&h, &["chat"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let file = state_of(&h).join(kellu_core::ledger::LEDGER_FILENAME);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("\tok\t"), "{text}");
+        assert!(
+            !text.contains("private") && !text.contains("question"),
+            "{text}"
+        );
+        let (_, out, _) = run_args(&h, &["usage", "--days", "3650"]);
+        assert!(out.contains("1 request(s)"), "{out}");
+        assert!(
+            out.contains("without a token count"),
+            "the fake reports no usage: {out}"
+        );
+    }
+
+    #[test]
+    fn with_the_ledger_off_nothing_is_recorded_and_usage_says_so() {
+        let mut h = harness(&[], "x");
+        h.services.load = user_config(&h, "[usage]\nledger = false\n");
+        feed(&mut h, b"hello\n/exit\n");
+        let (code, _, err) = run_args(&h, &["chat"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            !state_of(&h)
+                .join(kellu_core::ledger::LEDGER_FILENAME)
+                .exists()
+        );
+        let (code, out, _) = run_args(&h, &["usage"]);
+        assert_eq!(code, EXIT_OK);
+        assert!(out.contains("ledger = false"), "{out}");
+    }
+
+    #[test]
+    fn a_symlinked_record_stops_usage_and_never_the_chat() {
+        let mut h = harness(&[], "x");
+        let state = state_of(&h);
+        std::fs::create_dir_all(&state).unwrap();
+        let victim = h.flag_dir.path().join("victim");
+        std::fs::write(&victim, "untouched\n").unwrap();
+        std::os::unix::fs::symlink(&victim, state.join(kellu_core::ledger::LEDGER_FILENAME))
+            .unwrap();
+        let (code, _, err) = run_args(&h, &["usage"]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err.contains("symlink"), "{err}");
+        feed(&mut h, b"hello\n/exit\n");
+        let (code, out, err) = run_args(&h, &["chat"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(out.contains("ok"), "the answer still arrives: {out}");
+        assert!(err.contains("usage record is not being kept"), "{err}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
+    }
+
+    #[test]
+    fn a_priced_provider_whose_service_reports_no_counts_is_recorded_as_unknown() {
+        let mut h = harness(&[], "x");
+        h.services.load = user_config(
+            &h,
+            "[providers.gemma_direct]\nprice_unit = \"credits\"\nprice_input_per_mtok = 1\nprice_output_per_mtok = 2\n",
+        );
+        feed(&mut h, b"hello\n/exit\n");
+        let (code, _, err) = run_args(&h, &["chat"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        // The fake reports no token counts, so there is nothing to price: unknown, never zero.
+        let text = std::fs::read_to_string(state_of(&h).join(kellu_core::ledger::LEDGER_FILENAME))
+            .unwrap();
+        assert!(text.trim_end().ends_with("\t-\t-"), "{text}");
     }
 }

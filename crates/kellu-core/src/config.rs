@@ -41,8 +41,22 @@ const TOP_KEYS: &[&str] = &[
     "sandbox",
     "lsp",
     "ai",
+    "usage",
 ];
-const PROVIDER_KEYS: &[&str] = &["kind", "base_url", "model", "timeout_s", "keyring_name"];
+const PROVIDER_KEYS: &[&str] = &[
+    "kind",
+    "base_url",
+    "model",
+    "timeout_s",
+    "keyring_name",
+    "price_unit",
+    "price_input_per_mtok",
+    "price_output_per_mtok",
+];
+const USAGE_KEYS: &[&str] = &["ledger"];
+/// Highest price accepted, per million tokens, in the service's own unit. Anything above is a typo.
+const MAX_PRICE: f64 = 1_000_000.0;
+const MAX_UNIT_LEN: usize = 12;
 const ROUTE_KEYS: &[&str] = &["primary", "backup"];
 const ROUTER_KEYS: &[&str] = &["total_timeout_s"];
 const LOGGING_KEYS: &[&str] = &["level", "max_bytes", "backups"];
@@ -138,6 +152,37 @@ pub struct AiConfig {
     pub disabled_globs: Vec<String>,
 }
 
+/// What a service charges, in its own unit, as the person wrote it in the configuration. Shown for
+/// information only: Kellu never converts between units and never charges anything.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Price {
+    /// The unit as the service shows it (`USD`, `credits`, `EUR`...): a short plain word.
+    pub unit: String,
+    /// Per million prompt tokens.
+    pub input_per_mtok: f64,
+    /// Per million answer tokens.
+    pub output_per_mtok: f64,
+}
+
+impl Price {
+    /// The cost of a request in millionths of the unit, rounded up. Per million tokens times
+    /// tokens is already millionths, so no division is needed.
+    #[must_use]
+    pub fn cost_micro(&self, prompt_tokens: u64, completion_tokens: u64) -> u64 {
+        let micro = prompt_tokens as f64 * self.input_per_mtok
+            + completion_tokens as f64 * self.output_per_mtok;
+        // Saturating float-to-integer conversion: a NaN or a huge value cannot wrap.
+        micro.max(0.0).ceil() as u64
+    }
+}
+
+/// The local usage record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageConfig {
+    /// Keep a local record of every model request (numbers only, never any text).
+    pub ledger: bool,
+}
+
 /// Validated, immutable configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -150,6 +195,8 @@ pub struct Config {
     sandbox: SandboxConfig,
     lsp: LspConfig,
     ai: AiConfig,
+    usage: UsageConfig,
+    prices: BTreeMap<String, Price>,
     source: Option<PathBuf>,
 }
 
@@ -206,6 +253,19 @@ impl Config {
     #[must_use]
     pub fn ai(&self) -> &AiConfig {
         &self.ai
+    }
+
+    /// The local usage record settings.
+    #[must_use]
+    pub fn usage(&self) -> &UsageConfig {
+        &self.usage
+    }
+
+    /// What the provider `name` charges, if the configuration says (`None` is "unknown", never
+    /// "free").
+    #[must_use]
+    pub fn price(&self, name: &str) -> Option<&Price> {
+        self.prices.get(name)
     }
 
     /// The user file that was applied, if there was one.
@@ -425,7 +485,7 @@ fn check_name<'a>(name: &'a str, location: &str) -> Result<&'a str> {
 
 // --------------------------------------------------------------------- parsing ----
 
-fn parse_provider(name: &str, raw: &Value) -> Result<ProviderConfig> {
+fn parse_provider(name: &str, raw: &Value) -> Result<(ProviderConfig, Option<Price>)> {
     let location = format!("providers.{}", check_name(name, "providers")?);
     let table = as_table(raw, &location)?;
     check_keys(table, PROVIDER_KEYS, &location)?;
@@ -455,14 +515,60 @@ fn parse_provider(name: &str, raw: &Value) -> Result<ProviderConfig> {
             ));
         }
     };
-    Ok(ProviderConfig {
+    let price = parse_price(table, &location)?;
+    let provider = ProviderConfig {
         name: name.to_owned(),
         kind,
         base_url: base_url.trim_end_matches('/').to_owned(),
         model: get_str(table, "model", &location)?.to_owned(),
         timeout_s,
         keyring_name,
-    })
+    };
+    Ok((provider, price))
+}
+
+/// A unit is a short plain word: it is printed and written to the usage record.
+fn is_valid_unit(unit: &str) -> bool {
+    !unit.is_empty()
+        && unit.len() <= MAX_UNIT_LEN
+        && unit
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'$'))
+}
+
+/// The three price keys go together: all of them, or none (the price is then unknown).
+fn parse_price(table: &Table, location: &str) -> Result<Option<Price>> {
+    let present = [
+        "price_unit",
+        "price_input_per_mtok",
+        "price_output_per_mtok",
+    ]
+    .iter()
+    .filter(|key| table.contains_key(**key))
+    .count();
+    if present == 0 {
+        return Ok(None);
+    }
+    if present != 3 {
+        return Err(error_at(
+            location,
+            "price_unit, price_input_per_mtok and price_output_per_mtok go together",
+        ));
+    }
+    let unit = get_str(table, "price_unit", location)?;
+    if !is_valid_unit(unit) {
+        return Err(error_at(
+            &format!("{location}.price_unit"),
+            format!(
+                "expected a short word such as `USD` or `credits` (at most {MAX_UNIT_LEN} characters: letters, digits, _ - . $)"
+            ),
+        ));
+    }
+    Ok(Some(Price {
+        unit: unit.to_owned(),
+        input_per_mtok: get_number(table, "price_input_per_mtok", location, 0.0, MAX_PRICE)?,
+        output_per_mtok: get_number(table, "price_output_per_mtok", location, 0.0, MAX_PRICE)?,
+    }))
 }
 
 fn parse_route(
@@ -536,11 +642,15 @@ pub fn parse_config(
 
     let empty = Table::new();
 
-    let providers = section(&merged, "providers")?
-        .unwrap_or(&empty)
-        .iter()
-        .map(|(name, raw)| Ok((name.clone(), parse_provider(name, raw)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
+    let mut providers = BTreeMap::new();
+    let mut prices = BTreeMap::new();
+    for (name, raw) in section(&merged, "providers")?.unwrap_or(&empty) {
+        let (provider, price) = parse_provider(name, raw)?;
+        if let Some(price) = price {
+            prices.insert(name.clone(), price);
+        }
+        providers.insert(name.clone(), provider);
+    }
     if providers.is_empty() {
         return Err(error_at("providers", "at least one provider is required"));
     }
@@ -606,6 +716,12 @@ pub fn parse_config(
 
     let ai = parse_ai(section(&merged, "ai")?.unwrap_or(&empty))?;
 
+    let usage_table = section(&merged, "usage")?.unwrap_or(&empty);
+    check_keys(usage_table, USAGE_KEYS, "usage")?;
+    let usage = UsageConfig {
+        ledger: get_bool(usage_table, "ledger", "usage")?,
+    };
+
     Ok(Config {
         providers,
         routing,
@@ -616,6 +732,8 @@ pub fn parse_config(
         sandbox,
         lsp,
         ai,
+        usage,
+        prices,
         source,
     })
 }
@@ -1306,6 +1424,85 @@ mod tests {
         assert!(
             text.contains("kellu keys set") && !text.contains("sk-live-123"),
             "{text}"
+        );
+    }
+
+    // ------------------------------------------------------------ prices and [usage]
+
+    const PRICED: &str = "[providers.a]\nkind = \"openai_compat\"\nbase_url = \"https://a.example.com/v1\"\nmodel = \"m\"\ntimeout_s = 5\n";
+
+    fn priced(extra: &str) -> Result<Config> {
+        let user: Table = format!("{PRICED}{extra}").parse().unwrap();
+        parse_config(&load_defaults().unwrap(), Some(&user), None)
+    }
+
+    #[test]
+    fn no_price_means_unknown() {
+        let config = priced("").unwrap();
+        assert_eq!(config.price("a"), None);
+        assert!(config.usage().ledger, "the record is on by default");
+    }
+
+    #[test]
+    fn a_price_is_kept_in_the_services_own_unit() {
+        let config = priced(
+            "price_unit = \"credits\"\nprice_input_per_mtok = 0.5\nprice_output_per_mtok = 2\n",
+        )
+        .unwrap();
+        let price = config.price("a").unwrap();
+        assert_eq!(price.unit, "credits");
+        // 1000 prompt tokens at 0.5 and 100 answer tokens at 2, per million: 0.0007 credits.
+        assert_eq!(price.cost_micro(1000, 100), 700);
+        assert_eq!(price.cost_micro(0, 0), 0);
+        assert!(
+            price.cost_micro(u64::MAX, u64::MAX) > 1_000_000_000_000_000,
+            "huge counts saturate instead of wrapping"
+        );
+    }
+
+    #[test]
+    fn a_price_is_all_or_nothing_and_bounded() {
+        let message = |extra: &str| priced(extra).unwrap_err().to_string();
+        assert!(message("price_unit = \"USD\"\n").contains("go together"));
+        assert!(
+            message("price_unit = \"USD\"\nprice_input_per_mtok = 1\n").contains("go together")
+        );
+        let full = |unit: &str, input: &str, output: &str| {
+            message(&format!(
+                "price_unit = {unit}\nprice_input_per_mtok = {input}\nprice_output_per_mtok = {output}\n"
+            ))
+        };
+        assert!(full("\"US D\"", "1", "1").contains("price_unit"));
+        assert!(full("\"a\\tb\"", "1", "1").contains("price_unit"));
+        assert!(full("\"\"", "1", "1").contains("price_unit"));
+        assert!(full("\"USDUSDUSDUSDU\"", "1", "1").contains("price_unit"));
+        assert!(full("5", "1", "1").contains("price_unit"));
+        assert!(full("\"USD\"", "-1", "1").contains("price_input_per_mtok"));
+        assert!(full("\"USD\"", "1", "1e9").contains("price_output_per_mtok"));
+        assert!(full("\"USD\"", "nan", "1").contains("price_input_per_mtok"));
+        assert!(full("\"USD\"", "\"1\"", "1").contains("price_input_per_mtok"));
+    }
+
+    #[test]
+    fn the_usage_section_is_strict() {
+        assert!(!{
+            let user: Table = format!("{PRICED}[usage]\nledger = false\n")
+                .parse()
+                .unwrap();
+            parse_config(&load_defaults().unwrap(), Some(&user), None)
+                .unwrap()
+                .usage()
+                .ledger
+        });
+        let user: Table = format!("{PRICED}[usage]\nledger = 1\n").parse().unwrap();
+        assert!(parse_config(&load_defaults().unwrap(), Some(&user), None).is_err());
+        let user: Table = format!("{PRICED}[usage]\nverbose = true\n")
+            .parse()
+            .unwrap();
+        let error = parse_config(&load_defaults().unwrap(), Some(&user), None).unwrap_err();
+        assert!(
+            error.to_string().contains("usage: unknown key(s): verbose"),
+            "{error}"
         );
     }
 }

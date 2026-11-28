@@ -53,6 +53,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
   ratio of reported to estimated prompt tokens (needs 5 samples, bounded to 0.5x-3x, old samples
   fade), so a model that counts Spanish or code differently is planned with its own number.
   `plan::estimate_request` and `plan::scale_tokens`.
+- **Usage ledger and `kellu usage`.** `kellu-core::ledger` keeps a private record of every model
+  request in `usage.tsv` in the state directory: provider, model and task (names from the
+  configuration), the token counts the service reported, latency, outcome (`ok` or `cache`) and the
+  cost. Same kind of file as the log: 0600 in a 0700 directory, no symlinks, rotated at 1 MiB with
+  five generations kept. It never holds a prompt, an answer, a path or a key; names are cleaned so
+  they cannot break or forge a line. The format is versioned tab-separated text (`v1`), so it needs
+  no new dependency. Writing is best effort (a failure is logged and never reaches the request);
+  reading refuses a symlink, a file that is not yours or is writable by others, and a file over
+  4 MiB, and skips and counts lines it does not understand.
+- **Informative cost, in the service's own unit.** Optional per-provider keys `price_unit`,
+  `price_input_per_mtok` and `price_output_per_mtok` (all three or none; the unit is a short plain
+  word such as `USD` or `credits`; strict bounds). The cost is computed when the answer arrives,
+  from the counts the service reported, stored in millionths of the unit, and never converted. No
+  price, or an answer without counts, is recorded and shown as **unknown, never zero**.
+- `kellu usage [--days N]` (default 30, 1 to 3650): totals, by day (UTC) and by provider/model,
+  cache hits with the prompt tokens they did not send, and answers that came back without counts.
+  `kellu config show` lists the prices and whether the record is on.
+- `[usage] ledger = true|false` (default true) keeps or stops the record.
 
 #### Fixed
 - **Redaction ran after the window was cut**, so a secret straddling the edge of the window (or a
@@ -61,7 +79,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
   negative tests that fail without the fix.
 
 #### Changed
-- Workspace version is `0.2.0-dev.3` (the number follows the step, so a stale binary is easy to spot).
+- Workspace version is `0.2.0-dev.4` (the number follows the step, so a stale binary is easy to spot).
 - The LSP hover test now distinguishes the server's per-version cache from the assistant's
   exact-match cache: the same text in a new version costs no provider call.
 

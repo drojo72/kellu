@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use kellu_common::{KelluError, ProviderError};
 use kellu_core::config::{Config, load_defaults, parse_config};
+use kellu_core::ledger::{self, LEDGER_FILENAME, Ledger, Outcome};
 use kellu_core::router::{Clock, Router, TaskKind};
 use kellu_providers::{
     ChatRequest, ChatResponse, EventStream, Message, Provider, StreamEvent, ToolSpec,
@@ -138,6 +139,10 @@ impl Spec {
 }
 
 fn harness(specs: Vec<Spec>) -> Harness {
+    harness_with(specs, config(), None)
+}
+
+fn harness_with(specs: Vec<Spec>, config: Config, ledger: Option<Arc<Ledger>>) -> Harness {
     let time = Arc::new(Mutex::new(0.0));
     let clock: Clock = {
         let time = Arc::clone(&time);
@@ -160,8 +165,13 @@ fn harness(specs: Vec<Spec>) -> Harness {
             }),
         );
     }
+    let router = Router::new(config, providers, clock);
+    let router = match ledger {
+        Some(ledger) => router.with_ledger(ledger),
+        None => router,
+    };
     Harness {
-        router: Router::new(config(), providers, clock),
+        router,
         calls,
         time,
     }
@@ -673,7 +683,7 @@ fn the_summary_holds_numbers_and_names_only() {
 #[test]
 fn a_cache_hit_is_counted_apart_from_model_requests() {
     let h = harness(vec![spec("a"), spec("b"), spec("c")]);
-    h.router.note_cache_hit(40);
+    h.router.note_cache_hit(TaskKind::General, 40);
     let usage = h.router.usage();
     assert_eq!(
         (
@@ -682,5 +692,160 @@ fn a_cache_hit_is_counted_apart_from_model_requests() {
             usage.cache_saved_tokens
         ),
         (0, 1, 40)
+    );
+}
+
+const PRICED: &str = r#"
+[providers.a]
+kind = "openai_compat"
+base_url = "https://a.example.com/v1"
+model = "m"
+timeout_s = 5
+price_unit = "credits"
+price_input_per_mtok = 1
+price_output_per_mtok = 3
+[providers.b]
+kind = "openai_compat"
+base_url = "https://b.example.com/v1"
+model = "m"
+timeout_s = 5
+[routing.general]
+primary = "a"
+backup = ["b"]
+"#;
+
+fn ledgered(specs: Vec<Spec>) -> (Harness, tempfile::TempDir) {
+    let user: toml::Table = PRICED.parse().unwrap();
+    let config = parse_config(&load_defaults().unwrap(), Some(&user), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(dir.path(), Arc::new(|| 1_700_000_000)).unwrap();
+    (harness_with(specs, config, Some(Arc::new(ledger))), dir)
+}
+
+#[test]
+fn an_answer_is_recorded_with_its_cost_in_the_services_unit() {
+    let (h, dir) = ledgered(vec![
+        spec("a").chat(counted("a", "x", 1000, 100)),
+        spec("b"),
+    ]);
+    h.router.chat(TaskKind::General, &request()).unwrap();
+    let loaded = ledger::load(dir.path()).unwrap();
+    assert_eq!(loaded.entries.len(), 1);
+    let entry = &loaded.entries[0];
+    assert_eq!(
+        (
+            entry.provider.as_str(),
+            entry.model.as_str(),
+            entry.task.as_str()
+        ),
+        ("a", "m", "general")
+    );
+    assert_eq!((entry.prompt, entry.completion), (Some(1000), Some(100)));
+    assert_eq!(entry.outcome, Outcome::Answered);
+    // 1000 * 1 + 100 * 3 millionths of a credit.
+    assert_eq!(
+        (entry.cost_micro, entry.unit.as_deref()),
+        (Some(1300), Some("credits"))
+    );
+    assert_eq!(entry.ts, 1_700_000_000);
+}
+
+#[test]
+fn latency_is_measured_with_the_routers_clock() {
+    let (h, dir) = ledgered(vec![
+        spec("a").advancing(2.5).chat(counted("a", "x", 1, 1)),
+        spec("b"),
+    ]);
+    h.router.chat(TaskKind::General, &request()).unwrap();
+    assert_eq!(
+        ledger::load(dir.path()).unwrap().entries[0].latency_ms,
+        2500
+    );
+}
+
+#[test]
+fn a_provider_without_a_price_is_recorded_as_unknown_not_free() {
+    let (h, dir) = ledgered(vec![
+        spec("a").chat(Err(fail("a", "down", 500, false))),
+        spec("b").chat(counted("b", "x", 50, 5)),
+    ]);
+    h.router.chat(TaskKind::General, &request()).unwrap();
+    let entry = &ledger::load(dir.path()).unwrap().entries[0];
+    assert_eq!(entry.provider, "b");
+    assert_eq!((entry.cost_micro, entry.unit.as_deref()), (None, None));
+}
+
+#[test]
+fn an_answer_without_counts_has_no_cost_even_with_a_price() {
+    let (h, dir) = ledgered(vec![spec("a").chat(answer("a", "x")), spec("b")]);
+    h.router.chat(TaskKind::General, &request()).unwrap();
+    let entry = &ledger::load(dir.path()).unwrap().entries[0];
+    assert_eq!(
+        (entry.prompt, entry.completion, entry.cost_micro),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn failures_and_refusals_leave_no_entry() {
+    let (h, dir) = ledgered(vec![
+        spec("a").chat(Err(fail("a", "down", 500, false))),
+        spec("b").chat(Err(fail("b", "down", 500, false))),
+    ]);
+    assert!(h.router.chat(TaskKind::General, &request()).is_err());
+    assert!(ledger::load(dir.path()).unwrap().entries.is_empty());
+}
+
+#[test]
+fn a_stream_is_recorded_once_when_it_finishes() {
+    let mut finished = done("a", "hello");
+    if let Ok(StreamEvent::Done(response)) = &mut finished {
+        response.usage = Some(kellu_providers::Usage {
+            prompt_tokens: Some(10),
+            completion_tokens: Some(2),
+        });
+    }
+    let (h, dir) = ledgered(vec![
+        spec("a")
+            .stream(vec![text("he"), finished])
+            .stream(vec![text("x"), Err(fail("a", "lost", 0, true))]),
+        spec("b"),
+    ]);
+    let _: Vec<_> = h.router.stream(TaskKind::General, &request()).collect();
+    let _: Vec<_> = h.router.stream(TaskKind::General, &request()).collect();
+    assert_eq!(ledger::load(dir.path()).unwrap().entries.len(), 1);
+}
+
+#[test]
+fn a_cache_hit_is_recorded_as_such_with_the_tokens_it_saved() {
+    let (h, dir) = ledgered(vec![spec("a"), spec("b")]);
+    h.router.note_cache_hit(TaskKind::Explain, 120);
+    let entry = &ledger::load(dir.path()).unwrap().entries[0];
+    assert_eq!(entry.outcome, Outcome::Cached);
+    assert_eq!(
+        (entry.prompt, entry.completion, entry.cost_micro),
+        (Some(120), None, None)
+    );
+    assert_eq!(entry.task, "explain");
+}
+
+#[test]
+fn the_record_holds_no_text_and_a_ledger_that_cannot_write_does_not_break_requests() {
+    let (h, dir) = ledgered(vec![
+        spec("a").chat(counted("SECRET-ANSWER", "SECRET-ANSWER", 1, 1)),
+        spec("b"),
+    ]);
+    let request = ChatRequest::new(vec![Message::user("SECRET-PROMPT")]).unwrap();
+    h.router.chat(TaskKind::General, &request).unwrap();
+    let text = std::fs::read_to_string(dir.path().join(LEDGER_FILENAME)).unwrap();
+    assert!(!text.contains("SECRET"), "{text}");
+
+    // Take the directory away: the next answer is still delivered.
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    let (h2, _keep) = ledgered(vec![spec("a").chat(counted("a", "fine", 1, 1)), spec("b")]);
+    drop(_keep);
+    assert_eq!(
+        h2.router.chat(TaskKind::General, &request).unwrap().text,
+        "fine"
     );
 }

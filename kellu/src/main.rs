@@ -8,6 +8,7 @@ mod input;
 mod keys;
 mod providers_cmd;
 mod tools_cmd;
+mod usage_cmd;
 
 use std::io;
 use std::process::ExitCode;

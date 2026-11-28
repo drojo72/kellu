@@ -23,6 +23,7 @@ use kellu_providers::{
 };
 
 use crate::config::Config;
+use crate::ledger::{Entry, Ledger, Outcome};
 use crate::plan::estimate_request;
 use crate::usage::{NEUTRAL_MILLI, Sample, UsageSnapshot, UsageTracker};
 
@@ -224,6 +225,7 @@ pub struct Router {
     providers: BTreeMap<String, Box<dyn Provider>>,
     clock: Clock,
     usage: Mutex<UsageTracker>,
+    ledger: Option<Arc<Ledger>>,
 }
 
 impl Router {
@@ -239,7 +241,16 @@ impl Router {
             providers,
             clock,
             usage: Mutex::new(UsageTracker::new()),
+            ledger: None,
         }
+    }
+
+    /// Also write every answered request, and every cache hit, to the usage ledger. Writing is
+    /// best effort: a failure is logged and never reaches the caller.
+    #[must_use]
+    pub fn with_ledger(mut self, ledger: Arc<Ledger>) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     /// Build every configured provider. Keys are looked up per request, not here.
@@ -300,16 +311,37 @@ impl Router {
     }
 
     /// Count a request that was answered from a cache, with the estimated prompt it did not send.
-    pub fn note_cache_hit(&self, estimated_prompt: u32) {
+    pub fn note_cache_hit(&self, task: TaskKind, estimated_prompt: u32) {
         if let Ok(mut tracker) = self.usage.lock() {
             tracker.note_cache_hit(estimated_prompt);
         }
+        if let Some(ledger) = &self.ledger {
+            write_entry(
+                ledger,
+                Entry {
+                    ts: ledger.now(),
+                    provider: "cache".to_owned(),
+                    model: "-".to_owned(),
+                    task: task.as_str().to_owned(),
+                    prompt: Some(u64::from(estimated_prompt)),
+                    completion: None,
+                    latency_ms: 0,
+                    outcome: Outcome::Cached,
+                    cost_micro: None,
+                    unit: None,
+                },
+            );
+        }
     }
 
-    fn meter(&self, request: &ChatRequest) -> Meter<'_> {
+    fn meter(&self, task: TaskKind, request: &ChatRequest) -> Meter<'_> {
         Meter {
             usage: &self.usage,
             config: &self.config,
+            ledger: self.ledger.as_deref(),
+            clock: &self.clock,
+            started: (self.clock)(),
+            task,
             estimated: estimate_request(request),
         }
     }
@@ -331,7 +363,7 @@ impl Router {
     pub fn chat(&self, task: TaskKind, request: &ChatRequest) -> Result<ChatResponse, KelluError> {
         let mut failures = Vec::new();
         let mut attempts = self.attempts(task, request);
-        let meter = self.meter(request);
+        let meter = self.meter(task, request);
         while let Some((name, provider)) = attempts.next(&mut failures) {
             match provider.chat(request) {
                 Ok(response) => {
@@ -352,7 +384,7 @@ impl Router {
     pub fn stream(&self, task: TaskKind, request: &ChatRequest) -> RouterStream<'_> {
         RouterStream {
             attempts: self.attempts(task, request),
-            meter: self.meter(request),
+            meter: self.meter(task, request),
             task,
             request: request.clone(),
             failures: Vec::new(),
@@ -366,7 +398,18 @@ impl Router {
 struct Meter<'a> {
     usage: &'a Mutex<UsageTracker>,
     config: &'a Config,
+    ledger: Option<&'a Ledger>,
+    clock: &'a Clock,
+    started: f64,
+    task: TaskKind,
     estimated: u32,
+}
+
+/// Best effort: the ledger is information, never a reason to fail a request.
+fn write_entry(ledger: &Ledger, entry: Entry) {
+    if let Err(error) = ledger.record(&entry) {
+        log::warn!("usage ledger: {error}");
+    }
 }
 
 impl Meter<'_> {
@@ -391,6 +434,32 @@ impl Meter<'_> {
                 prompt_tokens: reported.prompt_tokens,
                 completion_tokens: reported.completion_tokens,
             });
+        }
+        if let Some(ledger) = self.ledger {
+            // A price turns reported tokens into a cost; with no count there is nothing to price.
+            let counted = reported.prompt_tokens.is_some() || reported.completion_tokens.is_some();
+            let price = self.config.price(provider).filter(|_| counted);
+            let elapsed = ((self.clock)() - self.started).max(0.0);
+            write_entry(
+                ledger,
+                Entry {
+                    ts: ledger.now(),
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
+                    task: self.task.as_str().to_owned(),
+                    prompt: reported.prompt_tokens,
+                    completion: reported.completion_tokens,
+                    latency_ms: (elapsed * 1000.0) as u64,
+                    outcome: Outcome::Answered,
+                    cost_micro: price.map(|p| {
+                        p.cost_micro(
+                            reported.prompt_tokens.unwrap_or(0),
+                            reported.completion_tokens.unwrap_or(0),
+                        )
+                    }),
+                    unit: price.map(|p| p.unit.clone()),
+                },
+            );
         }
     }
 }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use kellu_common::paths::state_dir;
 use kellu_core::assist::Assistant;
 use kellu_core::config::Config;
+use kellu_core::ledger::Ledger;
 use kellu_core::log::{configure_logging, default_redactor};
 use kellu_core::router::{Router, monotonic_clock};
 use kellu_core::session::SessionLog;
@@ -48,7 +49,18 @@ fn assistant(config: &Config, services: &Services, err: &mut dyn Write) -> Assis
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let router = Router::new(config.clone(), providers, monotonic_clock());
+    let mut router = Router::new(config.clone(), providers, monotonic_clock());
+    if config.usage().ledger {
+        // The record is information: when it cannot be opened the assistant still works.
+        match (services.state_dir)().and_then(|dir| Ledger::open(&dir, services.wall_clock.clone()))
+        {
+            Ok(ledger) => router = router.with_ledger(Arc::new(ledger)),
+            Err(error) => say(
+                err,
+                &format!("note: the usage record is not being kept ({error})"),
+            ),
+        }
+    }
     // The flag file of `kellu ai off` is looked at on every request. If the switch cannot be built
     // it fails closed: nothing is sent.
     let switch =

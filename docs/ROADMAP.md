@@ -98,7 +98,7 @@ per token, per language: Spanish and German cost more than English) and **calibr
 model from the `usage` each response reports. The estimate only plans; the service's own count is
 what the ledger records.
 
-**4. Ledger and policy** (core: `cheapest` and `balanced`; the rest in the tail). A local usage ledger (provider, model, task, prompt and answer tokens,
+**4. Ledger and policy** (ledger, informative cost and `kellu usage` done; policy and caps move to the 0.2.x tail: `cheapest` and `balanced` first). A local usage ledger (provider, model, task, prompt and answer tokens,
 latency, outcome, estimated cost; never any text; mode 0600; rotated; the cost is shown in each service's own unit, for people to
 read, with no currency conversion) feeds `kellu usage` (by day,
 provider, model, route). Per route, a **policy** picks the order of the chain: `cheapest`,
