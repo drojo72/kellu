@@ -27,7 +27,7 @@ fn inline_system(model: &str) -> bool {
 }
 
 /// Percent-encode one URL path segment (everything except unreserved characters).
-fn encode_segment(text: &str) -> String {
+pub(crate) fn encode_segment(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {

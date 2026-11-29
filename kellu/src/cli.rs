@@ -17,7 +17,9 @@ use secrecy::SecretString;
 
 use kellu_frontends::theme::Theme;
 
-use crate::{ai_cmd, doctor, frontends_cmd, input, keys, providers_cmd, tools_cmd, usage_cmd};
+use crate::{
+    ai_cmd, doctor, frontends_cmd, input, keys, models_cmd, providers_cmd, tools_cmd, usage_cmd,
+};
 
 /// Success.
 pub const EXIT_OK: u8 = 0;
@@ -53,6 +55,17 @@ enum Command {
     Providers {
         #[command(subcommand)]
         action: ProvidersAction,
+    },
+    /// List the models each service says your key can use (one request each, no tokens spent)
+    Models {
+        /// Provider name from the configuration (default: all of them)
+        name: Option<String>,
+        /// Only models whose id or name contains this text
+        #[arg(long)]
+        filter: Option<String>,
+        /// Show every model, including those without text answers, with no length limit
+        #[arg(long)]
+        all: bool,
     },
     /// List the tools the assistant may use and what each needs from you
     Tools,
@@ -141,6 +154,14 @@ pub type SecretReader = Box<dyn Fn(&str, &mut dyn Write) -> kellu_common::Result
 /// Builds a provider client from its configuration.
 pub type ProviderBuilder = Box<dyn Fn(&ProviderConfig, &KeyLookup) -> Box<dyn Provider>>;
 
+/// Asks a service which models its key can use.
+pub type ModelLister = Box<
+    dyn Fn(
+        &ProviderConfig,
+        &KeyLookup,
+    ) -> Result<kellu_providers::catalog::Catalog, kellu_common::ProviderError>,
+>;
+
 /// Probes the sandbox given the paths of `bwrap` and, if found, `prlimit`.
 pub type ProbeBox = Box<dyn Fn(&Path, Option<&Path>) -> kellu_sandbox::Probe>;
 /// Standard input for the interactive commands.
@@ -152,6 +173,8 @@ pub struct Services {
     pub read_secret: SecretReader,
     /// Builds the client `providers test` uses: same as `build_provider` but with a short total cap.
     pub build_probe: ProviderBuilder,
+    /// Asks a service which models its key can use (`kellu models`).
+    pub list_models: ModelLister,
     pub load: Box<dyn Fn() -> kellu_common::Result<Config>>,
     /// Probes bubblewrap (and `prlimit`) for `kellu doctor`.
     pub probe: ProbeBox,
@@ -197,6 +220,7 @@ impl Services {
                     .unwrap_or(std::time::Duration::from_secs(60));
                 build_provider_capped(config, lookup, cap)
             }),
+            list_models: Box::new(kellu_providers::catalog::list_models),
             load: Box::new(load),
             probe: Box::new(|bwrap, prlimit| {
                 kellu_sandbox::probe(bwrap, prlimit, &kellu_sandbox::SystemLayout::host())
@@ -426,6 +450,28 @@ where
             };
             providers_cmd::test(&config, name.as_deref(), &vault, services, out, err)
         }
+        Command::Models { name, filter, all } => {
+            let config = match (services.load)() {
+                Ok(config) => config,
+                Err(error) => {
+                    say(err, &format!("error: {error}"));
+                    return EXIT_ERROR;
+                }
+            };
+            let vault = match (services.vault)() {
+                Ok(vault) => vault,
+                Err(error) => {
+                    say(err, &format!("error: {error}"));
+                    return EXIT_ERROR;
+                }
+            };
+            let query = models_cmd::Query {
+                only: name.as_deref(),
+                filter: filter.as_deref(),
+                all,
+            };
+            models_cmd::list(&config, &query, &vault, services, out, err)
+        }
         Command::Ai { action } => match action {
             AiAction::Status => ai_cmd::status(services, out, err),
             AiAction::On => ai_cmd::on(services, out, err),
@@ -555,6 +601,7 @@ mod tests {
             vault: Box::new(move || Ok(Vault::new(Arc::clone(&vault_store) as Arc<_>))),
             read_secret: Box::new(move |_, _| Ok(SecretString::from(typed.to_owned()))),
             build_probe: fake_builder(failing, Arc::clone(&seen_for_builder)),
+            list_models: Box::new(fake_catalog),
             load: Box::new(defaults),
             probe: Box::new(|_, _| kellu_sandbox::Probe {
                 version: Some(kellu_sandbox::FIRST_PATCHED),
@@ -908,6 +955,114 @@ mod tests {
         let (code, out, _) = run_args(&h, &["lsp"]);
         assert_eq!(code, EXIT_ERROR);
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// A fixed listing; the provider `deepseek` fails with a message that leaks a key.
+    fn fake_catalog(
+        config: &ProviderConfig,
+        _lookup: &KeyLookup,
+    ) -> Result<kellu_providers::catalog::Catalog, kellu_common::ProviderError> {
+        use kellu_providers::catalog::{Catalog, ListedPrice, ModelInfo};
+        if config.name == "deepseek" {
+            return Err(kellu_common::ProviderError::new(
+                &config.name,
+                "HTTP 401: bad key sk-abcdefghijklmnopqrstuvwxyz0123456789",
+            ));
+        }
+        let model = |id: &str, chat: Option<bool>| ModelInfo {
+            id: id.to_owned(),
+            display_name: None,
+            context_tokens: Some(1_000_000),
+            max_output_tokens: Some(65_536),
+            chat,
+            price: None,
+            expires: None,
+        };
+        let mut priced = model("cheap-one", Some(true));
+        priced.price = Some(ListedPrice {
+            input_per_mtok: 0.5,
+            output_per_mtok: 2.0,
+        });
+        let mut retiring = model("old-one", Some(true));
+        retiring.expires = Some("2027-03-01".to_owned());
+        Ok(Catalog {
+            models: vec![
+                priced,
+                model(&config.model, Some(true)),
+                retiring,
+                model("embed-one", Some(false)),
+            ],
+            dropped: 2,
+            truncated: false,
+        })
+    }
+
+    #[test]
+    fn models_lists_every_provider_and_marks_the_configured_one() {
+        let h = harness(&[], "x");
+        let (code, out, err) = run_args(&h, &["models", "groq"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(out.contains("groq: 4 model(s) the key can use"), "{out}");
+        assert!(
+            out.contains("* llama-3.1-8b-instant"),
+            "the configured model is marked: {out}"
+        );
+        assert!(out.contains("0.50/2.00 USD per million tokens"), "{out}");
+        assert!(out.contains("retires 2027-03-01"), "{out}");
+        assert!(
+            !out.contains("embed-one"),
+            "non-chat models are hidden by default: {out}"
+        );
+        assert!(
+            out.contains("2 entry(ies) with an unsafe id were left out"),
+            "{out}"
+        );
+        let (_, all, _) = run_args(&h, &["models", "groq", "--all"]);
+        assert!(
+            all.contains("embed-one") && all.contains("(no text answers)"),
+            "{all}"
+        );
+        let (_, filtered, _) = run_args(&h, &["models", "groq", "--filter", "CHEAP"]);
+        assert!(
+            filtered.contains("cheap-one") && !filtered.contains("old-one"),
+            "{filtered}"
+        );
+        let (_, none, _) = run_args(&h, &["models", "groq", "--filter", "zzz"]);
+        assert!(none.contains("nothing matches"), "{none}");
+    }
+
+    #[test]
+    fn models_without_a_name_asks_all_and_a_failure_does_not_leak_the_key() {
+        let h = harness(&[], "x");
+        let (code, out, _) = run_args(&h, &["models"]);
+        assert_eq!(code, EXIT_ERROR, "one provider failed");
+        assert!(out.contains("deepseek: [FAIL]"), "{out}");
+        assert!(
+            !out.contains("abcdefghijklmnopqrstuvwxyz"),
+            "the key must not appear: {out}"
+        );
+        assert!(
+            out.contains("groq: 4 model(s)"),
+            "the others are still shown: {out}"
+        );
+    }
+
+    #[test]
+    fn models_for_an_unknown_provider_is_refused_without_asking_anyone() {
+        let h = harness(&[], "x");
+        let (code, _, err) = run_args(&h, &["models", "nope\u{1b}[31m"]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err.contains("no provider named 'nope"), "{err}");
+        assert!(!err.contains('\u{1b}'), "{err:?}");
+    }
+
+    #[test]
+    fn models_says_when_the_configured_model_is_not_listed() {
+        let mut h = harness(&[], "x");
+        h.services.list_models = Box::new(|_, _| Ok(kellu_providers::catalog::Catalog::default()));
+        let (code, out, _) = run_args(&h, &["models", "groq"]);
+        assert_eq!(code, EXIT_OK);
+        assert!(out.contains("is not in this listing"), "{out}");
     }
 
     // ------------------------------------------------------------ kellu usage

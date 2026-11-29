@@ -5,6 +5,7 @@
 //! callers pass a [`base::KeyLookup`], and keys are held in `secrecy` types.
 
 pub mod base;
+pub mod catalog;
 pub mod google;
 pub mod http;
 pub mod openai_compat;

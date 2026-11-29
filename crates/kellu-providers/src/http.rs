@@ -268,7 +268,7 @@ impl Transport {
         url: &str,
         headers: &[(&str, &str)],
         credential: Option<&Credential>,
-        payload: &Value,
+        payload: Option<&Value>,
     ) -> Result<http::Response<ureq::Body>, ProviderError> {
         let secret = credential.map(Credential::secret);
         if let Some(problem) = endpoint_problem(url) {
@@ -277,7 +277,12 @@ impl Transport {
             );
         }
         let invalid = || ProviderError::new(provider, "invalid request headers").not_retryable();
-        let mut builder = Request::builder().method(Method::POST).uri(url);
+        let method = if payload.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        let mut builder = Request::builder().method(method).uri(url);
         for (name, value) in headers {
             let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?;
             let value = HeaderValue::from_str(value).map_err(|_| invalid())?;
@@ -290,7 +295,7 @@ impl Transport {
             builder = builder.header(name, value);
         }
         let request = builder
-            .body(payload.to_string().into_bytes())
+            .body(payload.map_or_else(Vec::new, |p| p.to_string().into_bytes()))
             .map_err(|_| invalid())?;
 
         let agent = if request.uri().scheme_str() == Some("https") {
@@ -343,7 +348,31 @@ impl Transport {
         credential: Option<&Credential>,
         payload: &Value,
     ) -> Result<serde_json::Map<String, Value>, ProviderError> {
-        let response = self.send(provider, url, headers, credential, payload)?;
+        let response = self.send(provider, url, headers, credential, Some(payload))?;
+        self.read_object(provider, response)
+    }
+
+    /// GET `url` and return the decoded JSON object. Same rules as [`Transport::post_json`]:
+    /// unsafe endpoints, redirects and oversized bodies are refused, and errors are scrubbed.
+    ///
+    /// # Errors
+    /// The same as [`Transport::post_json`].
+    pub fn get_json(
+        &self,
+        provider: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        credential: Option<&Credential>,
+    ) -> Result<serde_json::Map<String, Value>, ProviderError> {
+        let response = self.send(provider, url, headers, credential, None)?;
+        self.read_object(provider, response)
+    }
+
+    fn read_object(
+        &self,
+        provider: &str,
+        response: http::Response<ureq::Body>,
+    ) -> Result<serde_json::Map<String, Value>, ProviderError> {
         let raw = response
             .into_body()
             .with_config()
@@ -385,7 +414,7 @@ impl Transport {
         credential: Option<&Credential>,
         payload: &Value,
     ) -> Result<SseEvents, ProviderError> {
-        let response = self.send(provider, url, headers, credential, payload)?;
+        let response = self.send(provider, url, headers, credential, Some(payload))?;
         let reader = BufReader::new(response.into_body().into_reader());
         Ok(SseEvents::new(provider, Box::new(reader), self.limits))
     }

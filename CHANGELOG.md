@@ -71,6 +71,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
   cache hits with the prompt tokens they did not send, and answers that came back without counts.
   `kellu config show` lists the prices and whether the record is on.
 - `[usage] ledger = true|false` (default true) keeps or stops the record.
+- **`kellu models [provider] [--filter TEXT] [--all]`.** Asks each service which models the key can
+  use, live (one `GET`, no tokens spent): Google by `models.list` (with pages), the rest by
+  `GET /models`. Shows context and output limits, whether the model answers text, the retirement
+  date when the service gives one, OpenRouter's own prices, and marks the configured model (and says
+  when it is not in the listing). Nothing is written to the configuration; you copy the id you want
+  into `model = "..."`. The listing is untrusted data: validated ids, cleaned labels, bounded size,
+  no redirects, no key in URLs or errors. `Transport::get_json` shares the hardened path of the POSTs.
+  What each service documents is in `docs/CATALOGS.md`.
 
 #### Fixed
 - **Redaction ran after the window was cut**, so a secret straddling the edge of the window (or a
@@ -79,7 +87,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
   negative tests that fail without the fix.
 
 #### Changed
-- Workspace version is `0.2.0-dev.4` (the number follows the step, so a stale binary is easy to spot).
+- Workspace version is `0.2.0-dev.5` (the number follows the step, so a stale binary is easy to spot).
 - The LSP hover test now distinguishes the server's per-version cache from the assistant's
   exact-match cache: the same text in a new version costs no provider call.
 
