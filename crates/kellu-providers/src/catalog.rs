@@ -36,6 +36,72 @@ pub struct ListedPrice {
     pub output_per_mtok: f64,
 }
 
+/// What a model produces. Services rarely say it outright, so apart from OpenRouter's declared
+/// modalities this is a hint taken from the id; [`ModelKind::Unknown`] means nothing pointed
+/// elsewhere and it is treated as text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelKind {
+    /// Text answers (chat, code).
+    Text,
+    /// Still images.
+    Image,
+    /// Video.
+    Video,
+    /// Speech in or out (text to speech, transcription, live audio).
+    Speech,
+    /// Music.
+    Music,
+    /// Vector embeddings.
+    Embedding,
+    /// Safety classifiers and guard models: they judge text, they do not answer.
+    Safety,
+    /// Nothing said which.
+    Unknown,
+}
+
+impl ModelKind {
+    /// Every kind a person can ask for, in display order.
+    pub const ALL: [ModelKind; 8] = [
+        ModelKind::Text,
+        ModelKind::Image,
+        ModelKind::Video,
+        ModelKind::Speech,
+        ModelKind::Music,
+        ModelKind::Embedding,
+        ModelKind::Safety,
+        ModelKind::Unknown,
+    ];
+
+    /// The word used on the command line and in listings.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Speech => "speech",
+            Self::Music => "music",
+            Self::Embedding => "embedding",
+            Self::Safety => "safety",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Read a label back (case-insensitive); `None` for anything else.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|kind| kind.label() == text)
+    }
+
+    /// Whether the model is meant to answer text prompts (an unknown kind is given the benefit of
+    /// the doubt: the person sees it marked as unknown).
+    #[must_use]
+    pub fn answers_text(self) -> bool {
+        matches!(self, Self::Text | Self::Unknown)
+    }
+}
+
 /// One model of a listing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelInfo {
@@ -47,12 +113,22 @@ pub struct ModelInfo {
     pub context_tokens: Option<u64>,
     /// Largest answer, in tokens.
     pub max_output_tokens: Option<u64>,
-    /// Whether it produces text answers; `None` when the service does not say.
-    pub chat: Option<bool>,
+    /// What it produces. Often inferred from the name: see [`ModelKind`].
+    pub kind: ModelKind,
     /// What the service says it charges (OpenRouter only).
     pub price: Option<ListedPrice>,
     /// Date after which the service retires it (`YYYY-MM-DD`), when it says.
     pub expires: Option<String>,
+}
+
+impl ModelInfo {
+    /// Whether the service itself lists it at zero for both prompt and answer. A model without a
+    /// listed price is not "not free": the price is simply unknown.
+    #[must_use]
+    pub fn listed_free(&self) -> bool {
+        self.price
+            .is_some_and(|p| p.input_per_mtok == 0.0 && p.output_per_mtok == 0.0)
+    }
 }
 
 /// A whole listing.
@@ -214,20 +290,26 @@ fn is_date(text: &str) -> bool {
         })
 }
 
-/// Words in a Google model id that mark it as made for something other than text answers. Google
-/// lists image, speech and music models with the same `generateContent` method as the text ones, so
-/// the method alone cannot tell them apart; the name is the only hint, and it is only a hint.
-const NOT_TEXT_WORDS: &[&str] = &[
-    "tts",
-    "image",
-    "lyria",
-    "live",
-    "transcribe",
-    "embedding",
-    "nano-banana",
-    "imagen",
-    "veo",
-];
+/// A guess at what a model produces from its id alone. Only a hint: ids are not a contract.
+fn kind_from_name(id: &str) -> Option<ModelKind> {
+    let id = id.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| id.contains(w));
+    if has(&["embed"]) {
+        Some(ModelKind::Embedding)
+    } else if has(&["guard", "moderation"]) {
+        Some(ModelKind::Safety)
+    } else if has(&["lyria"]) {
+        Some(ModelKind::Music)
+    } else if has(&["veo", "video", "sora"]) {
+        Some(ModelKind::Video)
+    } else if has(&["tts", "transcribe", "whisper", "live", "audio", "speech"]) {
+        Some(ModelKind::Speech)
+    } else if has(&["image", "imagen", "nano-banana", "flux", "dall-e"]) {
+        Some(ModelKind::Image)
+    } else {
+        None
+    }
+}
 
 fn google_model(data: &Map<String, Value>) -> Option<ModelInfo> {
     let name = data.get("name")?.as_str()?;
@@ -240,9 +322,12 @@ fn google_model(data: &Map<String, Value>) -> Option<ModelInfo> {
         display_name: label(data, "displayName"),
         context_tokens: count(data, "inputTokenLimit"),
         max_output_tokens: count(data, "outputTokenLimit"),
-        chat: texts(data.get("supportedGenerationMethods")).map(|methods| {
-            methods.contains(&"generateContent")
-                && !NOT_TEXT_WORDS.iter().any(|word| id.contains(word))
+        kind: kind_from_name(id).unwrap_or_else(|| {
+            match texts(data.get("supportedGenerationMethods")) {
+                Some(methods) if methods.contains(&"generateContent") => ModelKind::Text,
+                Some(methods) if methods.contains(&"embedContent") => ModelKind::Embedding,
+                _ => ModelKind::Unknown,
+            }
         }),
         price: None,
         expires: None,
@@ -271,6 +356,30 @@ fn listed_price(data: &Map<String, Value>) -> Option<ListedPrice> {
     })
 }
 
+/// Declared output modalities win; without them the name is the hint.
+fn compat_kind(id: &str, modes: Option<&[&str]>) -> ModelKind {
+    let named = kind_from_name(id);
+    let Some(modes) = modes else {
+        return named.unwrap_or(ModelKind::Unknown);
+    };
+    if modes.contains(&"text") {
+        return named
+            .filter(|kind| *kind == ModelKind::Safety)
+            .unwrap_or(ModelKind::Text);
+    }
+    if modes.contains(&"image") {
+        ModelKind::Image
+    } else if modes.contains(&"video") {
+        ModelKind::Video
+    } else if modes.contains(&"audio") {
+        ModelKind::Speech
+    } else if modes.contains(&"embeddings") {
+        ModelKind::Embedding
+    } else {
+        named.unwrap_or(ModelKind::Unknown)
+    }
+}
+
 fn compat_model(data: &Map<String, Value>) -> Option<ModelInfo> {
     let id = data.get("id")?.as_str()?;
     if !valid_id(id) {
@@ -292,7 +401,7 @@ fn compat_model(data: &Map<String, Value>) -> Option<ModelInfo> {
         max_output_tokens: count(data, "max_output_tokens")
             .or_else(|| count(data, "max_completion_tokens"))
             .or_else(|| top.and_then(|t| count(t, "max_completion_tokens"))),
-        chat: output_modalities.map(|modes| modes.contains(&"text")),
+        kind: compat_kind(id, output_modalities.as_deref()),
         price: listed_price(data),
         expires: data
             .get("expiration_date")
@@ -334,30 +443,34 @@ mod tests {
             (model.context_tokens, model.max_output_tokens),
             (Some(1_000_000), Some(65_536))
         );
-        assert_eq!(model.chat, Some(true));
+        assert_eq!(model.kind, ModelKind::Text);
         let embedding = parse_one(
             &json!({"name": "models/emb", "supportedGenerationMethods": ["embedContent"]}),
             google_model,
         )
         .unwrap();
-        assert_eq!(embedding.chat, Some(false));
+        assert_eq!(embedding.kind, ModelKind::Embedding);
         let silent = parse_one(&json!({"name": "models/other"}), google_model).unwrap();
-        assert_eq!(silent.chat, None, "not said is not no");
+        assert_eq!(silent.kind, ModelKind::Unknown, "not said is not text");
+        assert!(silent.kind.answers_text());
         // Google lists image, speech and music models with the text method too: the name decides.
-        for not_text in [
-            "gemini-2.5-flash-image",
-            "gemini-3.1-flash-tts-preview",
-            "lyria-3-pro-preview",
-            "gemini-live-1",
-            "gemini-transcribe-1",
-            "gemini-nano-banana-3",
+        for (name, kind) in [
+            ("gemini-2.5-flash-image", ModelKind::Image),
+            ("gemini-3.1-flash-tts-preview", ModelKind::Speech),
+            ("lyria-3-pro-preview", ModelKind::Music),
+            ("gemini-live-1", ModelKind::Speech),
+            ("gemini-transcribe-1", ModelKind::Speech),
+            ("gemini-nano-banana-3", ModelKind::Image),
+            ("veo-3", ModelKind::Video),
+            ("llama-prompt-guard-2-22m", ModelKind::Safety),
         ] {
             let model = parse_one(
-                &json!({"name": format!("models/{not_text}"), "supportedGenerationMethods": ["generateContent"]}),
+                &json!({"name": format!("models/{name}"), "supportedGenerationMethods": ["generateContent"]}),
                 google_model,
             )
             .unwrap();
-            assert_eq!(model.chat, Some(false), "{not_text}");
+            assert_eq!(model.kind, kind, "{name}");
+            assert!(!model.kind.answers_text(), "{name}");
         }
         for text in [
             "gemini-3.5-flash",
@@ -370,7 +483,7 @@ mod tests {
                 google_model,
             )
             .unwrap();
-            assert_eq!(model.chat, Some(true), "{text}");
+            assert_eq!(model.kind, ModelKind::Text, "{text}");
         }
     }
 
@@ -426,7 +539,7 @@ mod tests {
         assert!((price.input_per_mtok - 0.5).abs() < 1e-9, "{price:?}");
         assert!((price.output_per_mtok - 2.0).abs() < 1e-9, "{price:?}");
         assert_eq!(model.max_output_tokens, Some(8192));
-        assert_eq!(model.chat, Some(true));
+        assert_eq!(model.kind, ModelKind::Text);
         assert_eq!(model.expires.as_deref(), Some("2027-03-01"));
     }
 
@@ -479,12 +592,67 @@ mod tests {
             (model.context_tokens, model.max_output_tokens),
             (Some(131_072), Some(4096))
         );
-        assert_eq!(model.chat, Some(true));
+        assert_eq!(model.kind, ModelKind::Text);
         let audio = parse_one(
             &json!({"id": "w", "output_modalities": ["audio"]}),
             compat_model,
         )
         .unwrap();
-        assert_eq!(audio.chat, Some(false));
+        assert_eq!(audio.kind, ModelKind::Speech);
+        let draws = parse_one(
+            &json!({"id": "d", "architecture": {"output_modalities": ["image", "text"]}}),
+            compat_model,
+        )
+        .unwrap();
+        assert_eq!(
+            draws.kind,
+            ModelKind::Text,
+            "text among the outputs is still text"
+        );
+        let image_only = parse_one(
+            &json!({"id": "d2", "output_modalities": ["image"]}),
+            compat_model,
+        )
+        .unwrap();
+        assert_eq!(image_only.kind, ModelKind::Image);
+        let guard = parse_one(
+            &json!({"id": "meta/llama-guard-4", "output_modalities": ["text"]}),
+            compat_model,
+        )
+        .unwrap();
+        assert_eq!(
+            guard.kind,
+            ModelKind::Safety,
+            "a guard model judges, it does not answer"
+        );
+        let unnamed = parse_one(&json!({"id": "whisper-large-v3"}), compat_model).unwrap();
+        assert_eq!(
+            unnamed.kind,
+            ModelKind::Speech,
+            "no modalities: the name is the hint"
+        );
+        let plain = parse_one(&json!({"id": "plain"}), compat_model).unwrap();
+        assert_eq!(plain.kind, ModelKind::Unknown);
+    }
+
+    #[test]
+    fn kinds_are_read_back_by_their_labels_and_free_means_listed_at_zero() {
+        for kind in ModelKind::ALL {
+            assert_eq!(ModelKind::parse(kind.label()), Some(kind));
+        }
+        assert_eq!(ModelKind::parse(" TEXT "), Some(ModelKind::Text));
+        assert_eq!(ModelKind::parse("chat"), None);
+        let mut info = parse_one(&json!({"id": "x"}), compat_model).unwrap();
+        assert!(!info.listed_free(), "no price listed is not free");
+        info.price = Some(ListedPrice {
+            input_per_mtok: 0.0,
+            output_per_mtok: 0.0,
+        });
+        assert!(info.listed_free());
+        info.price = Some(ListedPrice {
+            input_per_mtok: 0.0,
+            output_per_mtok: 0.1,
+        });
+        assert!(!info.listed_free(), "free needs both sides at zero");
     }
 }

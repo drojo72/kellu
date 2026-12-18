@@ -7,8 +7,9 @@
 use std::io::Write;
 
 use kellu_common::text::{Redactor, strip_control_chars};
+use kellu_core::assist::Limits;
 use kellu_core::config::Config;
-use kellu_providers::catalog::{Catalog, ModelInfo};
+use kellu_providers::catalog::{Catalog, ModelInfo, ModelKind};
 use kellu_security::{PatternRedactor, Vault};
 
 use crate::cli::{EXIT_ERROR, EXIT_OK, Services, say};
@@ -47,15 +48,73 @@ fn price(info: &ModelInfo) -> String {
     })
 }
 
+/// Which kinds of model a listing shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kinds {
+    /// Models that answer text prompts (including those whose kind is unknown).
+    Text,
+    /// Exactly this kind.
+    Only(ModelKind),
+    /// Everything.
+    Every,
+}
+
+impl Kinds {
+    /// `text`, `image`, ..., or `all`; `None` for anything else.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.trim().eq_ignore_ascii_case("all") {
+            return Some(Self::Every);
+        }
+        match ModelKind::parse(text)? {
+            ModelKind::Text => Some(Self::Text),
+            kind => Some(Self::Only(kind)),
+        }
+    }
+
+    fn admits(self, kind: ModelKind) -> bool {
+        match self {
+            Self::Text => kind.answers_text(),
+            Self::Only(wanted) => kind == wanted,
+            Self::Every => true,
+        }
+    }
+}
+
+/// Why a model cannot serve the assistant's requests as they are sized today, when the listing
+/// says so. A limit the service did not report is not a failure: it is left unmarked.
+fn too_small(info: &ModelInfo, limits: &Limits) -> Option<String> {
+    let out = u64::from(limits.hover_tokens.max(limits.completion_tokens));
+    let ctx = u64::from(limits.prompt_tokens) + out;
+    if info.max_output_tokens.is_some_and(|max| max < out) {
+        Some(format!(
+            "answers capped below the {out} tokens Kellu asks for"
+        ))
+    } else if info.context_tokens.is_some_and(|max| max < ctx) {
+        Some(format!("context below the {ctx} tokens a request can need"))
+    } else {
+        None
+    }
+}
+
 fn line(info: &ModelInfo, width: usize, configured: &str) -> String {
     let mark = if info.id == configured { '*' } else { ' ' };
-    let note = match (&info.expires, info.chat) {
-        (Some(date), _) => format!("  retires {date}"),
-        (None, Some(false)) => "  (no text answers)".to_owned(),
-        (None, _) => String::new(),
-    };
+    let mut notes = String::new();
+    if let Some(date) = &info.expires {
+        notes.push_str(&format!("  retires {date}"));
+    }
+    match info.kind {
+        ModelKind::Text => {}
+        ModelKind::Unknown => notes.push_str("  [kind unknown]"),
+        kind => notes.push_str(&format!("  [{}]", kind.label())),
+    }
+    if info.kind.answers_text()
+        && let Some(why) = too_small(info, &Limits::default())
+    {
+        notes.push_str(&format!("  ! {why}"));
+    }
     format!(
-        "{mark} {:<width$}  {:>5} in / {:>5} out{}{note}",
+        "{mark} {:<width$}  {:>5} in / {:>5} out{}{notes}",
         info.id,
         tokens(info.context_tokens),
         tokens(info.max_output_tokens),
@@ -67,10 +126,11 @@ fn show_catalog(
     name: &str,
     configured: &str,
     catalog: &Catalog,
-    filter: Option<&str>,
-    all: bool,
+    query: &Query<'_>,
+    kinds: Kinds,
     out: &mut dyn Write,
 ) {
+    let (filter, all, free) = (query.filter, query.all, query.free);
     let wanted = filter.map(str::to_lowercase);
     let matches = |info: &&ModelInfo| {
         wanted.as_deref().is_none_or(|text| {
@@ -81,7 +141,8 @@ fn show_catalog(
                     .is_some_and(|n| n.to_lowercase().contains(text))
         })
     };
-    let usable = |info: &&ModelInfo| all || info.chat != Some(false);
+    let usable =
+        |info: &&ModelInfo| (all || kinds.admits(info.kind)) && (!free || info.listed_free());
     let shown: Vec<&ModelInfo> = catalog
         .models
         .iter()
@@ -122,6 +183,12 @@ fn show_catalog(
     if shown.is_empty() {
         say(out, "  nothing matches");
     }
+    if free && !catalog.models.iter().any(|info| info.price.is_some()) {
+        say(
+            out,
+            "  note: this service lists no prices, so --free cannot tell which are free; its free tier is in its own terms",
+        );
+    }
     if catalog.dropped > 0 {
         say(
             out,
@@ -147,8 +214,12 @@ pub struct Query<'a> {
     pub only: Option<&'a str>,
     /// Keep models whose id or name contains this text.
     pub filter: Option<&'a str>,
-    /// Include models without text answers and lift the length limit.
+    /// Include every kind of model and lift the length limit.
     pub all: bool,
+    /// `text` (default), `image`, `video`, `speech`, `music`, `embedding`, `safety`, or `all`.
+    pub kind: Option<&'a str>,
+    /// Only models the service itself lists at zero cost.
+    pub free: bool,
 }
 
 /// `kellu models [NAME] [--filter TEXT] [--all]`.
@@ -160,7 +231,23 @@ pub fn list(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    let Query { only, filter, all } = *query;
+    let kinds = match query.kind {
+        None => Kinds::Text,
+        Some(text) => match Kinds::parse(text) {
+            Some(kinds) => kinds,
+            None => {
+                say(
+                    err,
+                    &format!(
+                        "error: unknown type '{}': use text, image, video, speech, music, embedding, safety or all",
+                        strip_control_chars(text)
+                    ),
+                );
+                return EXIT_ERROR;
+            }
+        },
+    };
+    let only = query.only;
     let names: Vec<&str> = match only {
         Some(name) if config.providers().contains_key(name) => vec![name],
         Some(name) => {
@@ -187,7 +274,7 @@ pub fn list(
             &format!("asking {name} (up to {:.0}s)...", provider.timeout_s),
         );
         match (services.list_models)(provider, &lookup) {
-            Ok(catalog) => show_catalog(name, &provider.model, &catalog, filter, all, out),
+            Ok(catalog) => show_catalog(name, &provider.model, &catalog, query, kinds, out),
             Err(error) => {
                 failed += 1;
                 let message = strip_control_chars(&redactor.redact(&error.to_string()));

@@ -63,9 +63,15 @@ enum Command {
         /// Only models whose id or name contains this text
         #[arg(long)]
         filter: Option<String>,
-        /// Show every model, including those without text answers, with no length limit
+        /// Show every model of every type, with no length limit
         #[arg(long)]
         all: bool,
+        /// Kind of model: text (default), image, video, speech, music, embedding, safety, all
+        #[arg(long = "type", value_name = "KIND")]
+        kind: Option<String>,
+        /// Only models the service itself lists at zero cost
+        #[arg(long)]
+        free: bool,
     },
     /// List the tools the assistant may use and what each needs from you
     Tools,
@@ -450,7 +456,13 @@ where
             };
             providers_cmd::test(&config, name.as_deref(), &vault, services, out, err)
         }
-        Command::Models { name, filter, all } => {
+        Command::Models {
+            name,
+            filter,
+            all,
+            kind,
+            free,
+        } => {
             let config = match (services.load)() {
                 Ok(config) => config,
                 Err(error) => {
@@ -469,6 +481,8 @@ where
                 only: name.as_deref(),
                 filter: filter.as_deref(),
                 all,
+                kind: kind.as_deref(),
+                free,
             };
             models_cmd::list(&config, &query, &vault, services, out, err)
         }
@@ -962,35 +976,45 @@ mod tests {
         config: &ProviderConfig,
         _lookup: &KeyLookup,
     ) -> Result<kellu_providers::catalog::Catalog, kellu_common::ProviderError> {
-        use kellu_providers::catalog::{Catalog, ListedPrice, ModelInfo};
+        use kellu_providers::catalog::{Catalog, ListedPrice, ModelInfo, ModelKind};
         if config.name == "deepseek" {
             return Err(kellu_common::ProviderError::new(
                 &config.name,
                 "HTTP 401: bad key sk-abcdefghijklmnopqrstuvwxyz0123456789",
             ));
         }
-        let model = |id: &str, chat: Option<bool>| ModelInfo {
+        let model = |id: &str, kind: ModelKind| ModelInfo {
             id: id.to_owned(),
             display_name: None,
             context_tokens: Some(1_000_000),
             max_output_tokens: Some(65_536),
-            chat,
+            kind,
             price: None,
             expires: None,
         };
-        let mut priced = model("cheap-one", Some(true));
+        let mut priced = model("cheap-one", ModelKind::Text);
         priced.price = Some(ListedPrice {
             input_per_mtok: 0.5,
             output_per_mtok: 2.0,
         });
-        let mut retiring = model("old-one", Some(true));
+        let mut small = model("tiny-one", ModelKind::Text);
+        small.max_output_tokens = Some(256);
+        let mut gratis = model("gratis-one", ModelKind::Text);
+        gratis.price = Some(ListedPrice {
+            input_per_mtok: 0.0,
+            output_per_mtok: 0.0,
+        });
+        let mut retiring = model("old-one", ModelKind::Text);
         retiring.expires = Some("2027-03-01".to_owned());
         Ok(Catalog {
             models: vec![
                 priced,
-                model(&config.model, Some(true)),
+                model(&config.model, ModelKind::Text),
                 retiring,
-                model("embed-one", Some(false)),
+                model("embed-one", ModelKind::Embedding),
+                small,
+                gratis,
+                model("mystery", ModelKind::Unknown),
             ],
             dropped: 2,
             truncated: false,
@@ -1002,7 +1026,7 @@ mod tests {
         let h = harness(&[], "x");
         let (code, out, err) = run_args(&h, &["models", "groq"]);
         assert_eq!(code, EXIT_OK, "{err}");
-        assert!(out.contains("groq: 4 model(s) the key can use"), "{out}");
+        assert!(out.contains("groq: 7 model(s) the key can use"), "{out}");
         assert!(
             out.contains("* llama-3.1-8b-instant"),
             "the configured model is marked: {out}"
@@ -1019,7 +1043,7 @@ mod tests {
         );
         let (_, all, _) = run_args(&h, &["models", "groq", "--all"]);
         assert!(
-            all.contains("embed-one") && all.contains("(no text answers)"),
+            all.contains("embed-one") && all.contains("[embedding]"),
             "{all}"
         );
         let (_, filtered, _) = run_args(&h, &["models", "groq", "--filter", "CHEAP"]);
@@ -1029,6 +1053,44 @@ mod tests {
         );
         let (_, none, _) = run_args(&h, &["models", "groq", "--filter", "zzz"]);
         assert!(none.contains("nothing matches"), "{none}");
+    }
+
+    #[test]
+    fn models_can_be_chosen_by_type_and_by_listed_cost_and_flag_limits_that_are_too_small() {
+        let h = harness(&[], "x");
+        let (_, text, _) = run_args(&h, &["models", "groq"]);
+        assert!(
+            text.contains("tiny-one") && text.contains("! answers capped below the 1024 tokens"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("cheap-one  ")
+                || !text.contains("cheap-one")
+                || !text.contains("! context"),
+            "a big model is not flagged: {text}"
+        );
+        assert!(
+            text.contains("mystery") && text.contains("[kind unknown]"),
+            "{text}"
+        );
+        let (_, embeddings, _) = run_args(&h, &["models", "groq", "--type", "EMBEDDING"]);
+        assert!(
+            embeddings.contains("embed-one") && !embeddings.contains("cheap-one"),
+            "{embeddings}"
+        );
+        let (_, free, _) = run_args(&h, &["models", "groq", "--free"]);
+        assert!(
+            free.contains("gratis-one") && !free.contains("cheap-one") && !free.contains("mystery"),
+            "an unpriced model is not claimed free: {free}"
+        );
+        let (_, every, _) = run_args(&h, &["models", "groq", "--type", "all"]);
+        assert!(
+            every.contains("embed-one") && every.contains("cheap-one"),
+            "{every}"
+        );
+        let (code, _, err) = run_args(&h, &["models", "groq", "--type", "chat"]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err.contains("unknown type 'chat'"), "{err}");
     }
 
     #[test]
@@ -1042,7 +1104,7 @@ mod tests {
             "the key must not appear: {out}"
         );
         assert!(
-            out.contains("groq: 4 model(s)"),
+            out.contains("groq: 7 model(s)"),
             "the others are still shown: {out}"
         );
     }

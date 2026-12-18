@@ -71,6 +71,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
   cache hits with the prompt tokens they did not send, and answers that came back without counts.
   `kellu config show` lists the prices and whether the record is on.
 - `[usage] ledger = true|false` (default true) keeps or stops the record.
+- **`kellu models --type KIND` and `--free`.** Models are classified as text, image, video, speech,
+  music, embedding or safety (guard) models: by the modalities OpenRouter declares, otherwise by a
+  hint in the id (only a hint; `unknown` is shown as such and treated as text). `--type` picks one
+  kind or `all`; `--free` keeps only models the service itself lists at zero cost (no price listed
+  is *not* free; services without prices, such as Google, say so). A model whose reported output
+  cap is below what Kellu asks for (1024 tokens) or whose context cannot hold a request is flagged
+  `!`; a limit the service did not report is never flagged. Replaces the `chat` flag.
 - **`kellu models` hides Google image, speech and music models by name.** Google lists them with the
   same `generateContent` method as the text models, so the method alone claimed they answered text
   (seen on a real key: `lyria-*`, `*-tts`, `*-image`, `gemini-live-*`). `--all` still shows them.
@@ -92,7 +99,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
   negative tests that fail without the fix.
 
 #### Changed
-- Workspace version is `0.2.0-dev.6` (the number follows the step, so a stale binary is easy to spot).
+- Workspace version is `0.2.0-dev.7` (the number follows the step, so a stale binary is easy to spot).
 - The LSP hover test now distinguishes the server's per-version cache from the assistant's
   exact-match cache: the same text in a new version costs no provider call.
 
