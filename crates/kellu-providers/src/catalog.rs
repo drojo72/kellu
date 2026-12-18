@@ -214,6 +214,21 @@ fn is_date(text: &str) -> bool {
         })
 }
 
+/// Words in a Google model id that mark it as made for something other than text answers. Google
+/// lists image, speech and music models with the same `generateContent` method as the text ones, so
+/// the method alone cannot tell them apart; the name is the only hint, and it is only a hint.
+const NOT_TEXT_WORDS: &[&str] = &[
+    "tts",
+    "image",
+    "lyria",
+    "live",
+    "transcribe",
+    "embedding",
+    "nano-banana",
+    "imagen",
+    "veo",
+];
+
 fn google_model(data: &Map<String, Value>) -> Option<ModelInfo> {
     let name = data.get("name")?.as_str()?;
     let id = name.strip_prefix("models/").unwrap_or(name);
@@ -225,8 +240,10 @@ fn google_model(data: &Map<String, Value>) -> Option<ModelInfo> {
         display_name: label(data, "displayName"),
         context_tokens: count(data, "inputTokenLimit"),
         max_output_tokens: count(data, "outputTokenLimit"),
-        chat: texts(data.get("supportedGenerationMethods"))
-            .map(|methods| methods.contains(&"generateContent")),
+        chat: texts(data.get("supportedGenerationMethods")).map(|methods| {
+            methods.contains(&"generateContent")
+                && !NOT_TEXT_WORDS.iter().any(|word| id.contains(word))
+        }),
         price: None,
         expires: None,
     })
@@ -326,6 +343,35 @@ mod tests {
         assert_eq!(embedding.chat, Some(false));
         let silent = parse_one(&json!({"name": "models/other"}), google_model).unwrap();
         assert_eq!(silent.chat, None, "not said is not no");
+        // Google lists image, speech and music models with the text method too: the name decides.
+        for not_text in [
+            "gemini-2.5-flash-image",
+            "gemini-3.1-flash-tts-preview",
+            "lyria-3-pro-preview",
+            "gemini-live-1",
+            "gemini-transcribe-1",
+            "gemini-nano-banana-3",
+        ] {
+            let model = parse_one(
+                &json!({"name": format!("models/{not_text}"), "supportedGenerationMethods": ["generateContent"]}),
+                google_model,
+            )
+            .unwrap();
+            assert_eq!(model.chat, Some(false), "{not_text}");
+        }
+        for text in [
+            "gemini-3.5-flash",
+            "gemini-flash-latest",
+            "gemma-4-31b-it",
+            "gemini-3.1-pro-preview",
+        ] {
+            let model = parse_one(
+                &json!({"name": format!("models/{text}"), "supportedGenerationMethods": ["generateContent"]}),
+                google_model,
+            )
+            .unwrap();
+            assert_eq!(model.chat, Some(true), "{text}");
+        }
     }
 
     #[test]

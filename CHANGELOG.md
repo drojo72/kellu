@@ -71,6 +71,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
   cache hits with the prompt tokens they did not send, and answers that came back without counts.
   `kellu config show` lists the prices and whether the record is on.
 - `[usage] ledger = true|false` (default true) keeps or stops the record.
+- **`kellu models` hides Google image, speech and music models by name.** Google lists them with the
+  same `generateContent` method as the text models, so the method alone claimed they answered text
+  (seen on a real key: `lyria-*`, `*-tts`, `*-image`, `gemini-live-*`). `--all` still shows them.
+  Token counts of about a million print as `1M` instead of `1048k`. `docs/CATALOGS.md` notes that
+  Groq also sends prices (unit assumed) and that a listing is not access.
 - **`kellu models [provider] [--filter TEXT] [--all]`.** Asks each service which models the key can
   use, live (one `GET`, no tokens spent): Google by `models.list` (with pages), the rest by
   `GET /models`. Shows context and output limits, whether the model answers text, the retirement
@@ -87,7 +92,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
   negative tests that fail without the fix.
 
 #### Changed
-- Workspace version is `0.2.0-dev.5` (the number follows the step, so a stale binary is easy to spot).
+- Workspace version is `0.2.0-dev.6` (the number follows the step, so a stale binary is easy to spot).
 - The LSP hover test now distinguishes the server's per-version cache from the assistant's
   exact-match cache: the same text in a new version costs no provider call.
 

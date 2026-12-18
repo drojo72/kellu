@@ -20,7 +20,15 @@ const DEFAULT_LIMIT: usize = 60;
 fn tokens(count: Option<u64>) -> String {
     match count {
         None => "?".to_owned(),
-        Some(n) if n >= 1_000_000 && n % 1_000_000 == 0 => format!("{}M", n / 1_000_000),
+        Some(n) if n >= 1_000_000 => {
+            // 1,048,576 and 1,000,000 are both "1M": tenths of a million, no false precision.
+            let tenths = (n + 50_000) / 100_000;
+            if tenths % 10 == 0 {
+                format!("{}M", tenths / 10)
+            } else {
+                format!("{}.{}M", tenths / 10, tenths % 10)
+            }
+        }
         Some(n) if n >= 1000 => format!("{}k", n / 1000),
         Some(n) => n.to_string(),
     }
@@ -195,5 +203,22 @@ pub fn list(
             "To use a model, put its id in `model = \"...\"` under [providers.<name>] in config.toml.",
         );
         EXIT_OK
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tokens;
+
+    #[test]
+    fn token_counts_are_short_and_do_not_pretend_precision() {
+        assert_eq!(tokens(None), "?");
+        assert_eq!(tokens(Some(512)), "512");
+        assert_eq!(tokens(Some(8192)), "8k");
+        assert_eq!(tokens(Some(131_072)), "131k");
+        assert_eq!(tokens(Some(1_000_000)), "1M");
+        assert_eq!(tokens(Some(1_048_576)), "1M");
+        assert_eq!(tokens(Some(2_000_000)), "2M");
+        assert_eq!(tokens(Some(1_500_000)), "1.5M");
     }
 }
