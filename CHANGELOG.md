@@ -135,6 +135,11 @@ enable/disable, cost policies and daily caps, prompt presets, `kellu bench`.
 - The LSP hover test now distinguishes the server's per-version cache from the assistant's
   exact-match cache: the same text in a new version costs no provider call.
 
+## [0.1.0]
+
+Tagged `v0.1.0`. Its `Cargo.toml` still says `0.1.0-dev.0`: the version number was not bumped
+before tagging, and `0.2.0` is the first release whose binary reports its own version.
+
 ### Changed
 - Packaged routes: `code` and `explain` now start with `gemma_direct` (the old primaries failed on
   balance or demand and made the first hover take seconds). Provider `groq` uses
