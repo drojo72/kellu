@@ -272,6 +272,33 @@ runtimes locales, perfiles de hardware y MCP; 0.9.0 endurecimiento; 1.0.0.
 instrucciones del proyecto y no está en el repositorio. El prototipo de Python completo
 (`kellu-M2.zip`) es para la rama `original-python`.
 
+## 9.6 Estado al cierre de 0.2.0 "Control" (2026-12-19)
+
+Rama `dev-0.2-control` (desde `main` ce3fad9), versión `0.2.0`. Orden de trabajo cumplido: caché exacta
+y planificador de presupuesto; interruptor de IA (`kellu ai on|off|status`, `[ai]`); contador de
+tokens con calibración por modelo; costo informativo en la unidad del servicio y registro persistente
+(`usage.tsv`, `kellu usage`); catálogo real (`kellu models [NOMBRE] --filter --type --free --all`,
+sin gastar tokens, ids validados, tipos text/image/video/speech/music/embedding/safety inferidos,
+marca `!` si el tope de salida o el contexto no alcanzan); preferencias por tarea
+(`kellu route show|use|reset|profile`, entradas `proveedor/modelo`, `free_first`, `[models."..."]` con
+`free`, `enabled`, `max_output_tokens`, `timeout_s`, precios; las guarda `preferences.toml`, 0600,
+reemplazo atómico, validado como configuración completa antes de escribir, gana sobre `config.toml`);
+`kellu providers test NOMBRE --prompt --max-out --timeout`.
+Decisiones: "gratis" solo lo declara el usuario o un precio cero (sin precio = desconocido, nunca
+gratis); "viable" se decide por petición (tope declarado menor a lo pedido salta al siguiente sin
+llamar); `models` y `providers test` sin nombre ignoran las entradas `proveedor/modelo`.
+Verificado: fmt, clippy `-D warnings` y 758 tests en verde (como `nobody`), mutaciones detectadas.
+Verificado por el usuario en su equipo con claves reales: `kellu models`, `route`, `providers test`
+(`gemini-3.5-flash-lite` ok en 1,6 s; `gemini-4-hydrogen` dio timeout y luego 503 "alta demanda", es
+del servicio; queda como respaldo con timeout corto).
+No verificado: Kate real, `cargo deny`/`cargo audit`, precios de Groq (unidad supuesta), cuotas
+gratuitas de Google (el listado no las informa).
+Cola 0.2.x (no incluida): caché del catálogo en disco, salud del router, hilo de trabajo del LSP,
+`$/cancelRequest`, `window/showMessage`, parámetros avanzados por proveedor, desactivar por
+proyecto, políticas y topes diarios, presets de prompt, `kellu bench`.
+Pendiente del usuario: fusionar `dev-0.2-control` en `main` (las pruebas fueron locales, aún no está
+en `main`), etiquetar `v0.2.0` y la etiqueta `v0.1.0` (el proxy de la sesión rechaza etiquetas).
+
 ## 9. Estado al cierre de M6 (2026-11-09)
 
 **Verificado** (Rust 1.91.1 por apt, bubblewrap 0.9.0, git del contenedor, kernel 6.18):

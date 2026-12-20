@@ -48,7 +48,7 @@ LSP robustness, exact-match cache, budget planner, usage ledger with caps, `kell
 presets. **0.2.x tail (only if the core proves stable):** `kellu bench`, the `fastest` and
 `quality` policies, the golden set.
 
-- **Model catalog (done: `kellu models` lists live by type/free, `kellu route use/reset/profile/show` with `preferences.toml`, enable/disable and per-request answer-limit skipping; the on-disk catalog cache remains).** `kellu models refresh [provider]` asks each service for the models the
+- **Model catalog (done in 0.2.0: `kellu models` lists live by type/free, `kellu route use/reset/profile/show` with `preferences.toml`, enable/disable and per-request answer-limit skipping; the on-disk catalog cache remains).** `kellu models refresh [provider]` asks each service for the models the
   account can really use (`GET /models` for OpenAI-compatible services, the model list of Google),
   and caches the result under `~/.cache/kellu/`. Never at startup or build (no effects at start);
   always an explicit command. `kellu models list` shows it, flags paid or unknown cost, and

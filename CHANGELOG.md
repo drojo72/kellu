@@ -18,7 +18,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 
 ## [Unreleased]
 
-### 0.2.0 (in development, branch `dev-0.2-control`)
+## [0.2.0] - 2026-12-19 "Control"
+
+Providers, models, tokens and cost. A token spent is the last resort: the AI switch, the exact
+cache and the budget planner come before the router.
+
+**Not in this release (moved to the 0.2.x tail, nothing half done):** the on-disk catalog cache,
+router health (cooldown of a failing primary), LSP worker thread, `$/cancelRequest` and
+`window/showMessage`, advanced provider settings (reasoning level, rate limits), project-level
+enable/disable, cost policies and daily caps, prompt presets, `kellu bench`.
 
 #### Added
 - **AI switch.** `[ai]` in `config.toml` (`enabled`, `disabled_languages`, `disabled_globs`, strict
