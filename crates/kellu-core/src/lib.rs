@@ -8,6 +8,7 @@ pub mod config;
 pub mod ledger;
 pub mod log;
 pub mod plan;
+pub mod prefs;
 pub mod router;
 pub mod session;
 pub mod switch;

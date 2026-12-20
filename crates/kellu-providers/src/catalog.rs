@@ -247,7 +247,8 @@ impl Builder {
 }
 
 /// A model id is put in a configuration file and a URL: a short, plain token or nothing.
-fn valid_id(id: &str) -> bool {
+#[must_use]
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_LEN
         && !id.contains("..")

@@ -849,3 +849,60 @@ fn the_record_holds_no_text_and_a_ledger_that_cannot_write_does_not_break_reques
         "fine"
     );
 }
+
+fn capped_config() -> Config {
+    let text = format!(
+        "{USER}[models.a]\nmax_output_tokens = 512\n[models.b]\nmax_output_tokens = 4096\n"
+    );
+    let user: toml::Table = text.parse().unwrap();
+    parse_config(&load_defaults().unwrap(), Some(&user), None).unwrap()
+}
+
+#[test]
+fn an_entry_whose_declared_cap_is_below_the_answer_asked_for_is_skipped_without_a_call() {
+    let h = harness_with(
+        vec![
+            spec("a").chat(answer("a", "from a")),
+            spec("b").chat(answer("b", "from b")),
+            spec("c"),
+        ],
+        capped_config(),
+        None,
+    );
+    let big = request().with_max_tokens(1024);
+    assert_eq!(
+        h.router.chat(TaskKind::General, &big).unwrap().provider,
+        "b"
+    );
+    assert_eq!(
+        h.calls("a"),
+        0,
+        "no request is spent on a model that cannot answer in full"
+    );
+    // A request that fits (or does not say) still goes to the first.
+    let small = request().with_max_tokens(512);
+    assert_eq!(
+        h.router.chat(TaskKind::General, &small).unwrap().provider,
+        "a"
+    );
+    // Unknown caps never block: `c` declares none.
+    let h = harness_with(
+        vec![spec("c").chat(answer("c", "ok"))],
+        capped_config(),
+        None,
+    );
+    assert_eq!(h.router.chat(TaskKind::Code, &big).unwrap().provider, "c");
+}
+
+#[test]
+fn when_every_entry_is_too_small_the_failure_says_why() {
+    let h = harness_with(vec![spec("a"), spec("b")], capped_config(), None);
+    let huge = request().with_max_tokens(100_000);
+    let list = failures(h.router.chat(TaskKind::General, &huge).unwrap_err());
+    assert!(
+        list.iter()
+            .any(|(name, _, msg, _)| name == "a" && msg.contains("capped at 512")),
+        "{list:?}"
+    );
+    assert_eq!(h.calls("a") + h.calls("b"), 0);
+}

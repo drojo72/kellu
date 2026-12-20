@@ -8,6 +8,7 @@ mod input;
 mod keys;
 mod models_cmd;
 mod providers_cmd;
+mod route_cmd;
 mod tools_cmd;
 mod usage_cmd;
 

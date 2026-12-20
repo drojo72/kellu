@@ -18,7 +18,8 @@ use secrecy::SecretString;
 use kellu_frontends::theme::Theme;
 
 use crate::{
-    ai_cmd, doctor, frontends_cmd, input, keys, models_cmd, providers_cmd, tools_cmd, usage_cmd,
+    ai_cmd, doctor, frontends_cmd, input, keys, models_cmd, providers_cmd, route_cmd, tools_cmd,
+    usage_cmd,
 };
 
 /// Success.
@@ -73,6 +74,11 @@ enum Command {
         #[arg(long)]
         free: bool,
     },
+    /// Choose which models serve each kind of task, and say what you know about them
+    Route {
+        #[command(subcommand)]
+        action: RouteAction,
+    },
     /// List the tools the assistant may use and what each needs from you
     Tools,
     /// Switch the AI on or off without editing the configuration or restarting the editor
@@ -121,6 +127,48 @@ enum ProvidersAction {
     Test {
         /// Provider name from the configuration
         name: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RouteAction {
+    /// Show, per task, the models in the order they are tried, with what is known about each
+    Show,
+    /// Set the models of a task (general, code, explain), first choice first
+    Use {
+        /// The task route
+        route: String,
+        /// Providers (`groq`) or models of a provider (`google/gemini-3.5-flash-lite`)
+        #[arg(required = true)]
+        entries: Vec<String>,
+        /// Try the models you declared free first, then the rest in the order given
+        #[arg(long)]
+        free_first: bool,
+    },
+    /// Forget your choice for a task (or for all of them): back to config.toml and the defaults
+    Reset {
+        /// The task route (default: all)
+        route: Option<String>,
+    },
+    /// Declare what you know about a model: free or paid, its answer limit, in use or not
+    Profile {
+        /// A provider or `provider/model`
+        entry: String,
+        /// It costs nothing to use (you know it from the service's own terms)
+        #[arg(long, conflicts_with = "paid")]
+        free: bool,
+        /// It is not free (also overrides a zero price)
+        #[arg(long)]
+        paid: bool,
+        /// The largest answer it gives, in tokens: a request for more skips it
+        #[arg(long, value_name = "TOKENS")]
+        max_out: Option<u32>,
+        /// Take it out of every route
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        /// Put it back
+        #[arg(long)]
+        enable: bool,
     },
 }
 
@@ -196,6 +244,8 @@ pub struct Services {
     pub home: Box<dyn Fn() -> kellu_common::Result<std::path::PathBuf>>,
     /// Where the flag file of `kellu ai off` lives. Resolving it creates nothing.
     pub ai_flag: Box<dyn Fn() -> kellu_common::Result<std::path::PathBuf>>,
+    /// The configuration file; the preferences file lives next to it. Resolving it creates nothing.
+    pub config_file: Box<dyn Fn() -> kellu_common::Result<std::path::PathBuf>>,
     /// The state directory (the usage record lives there). Resolving it creates nothing.
     pub state_dir: Box<dyn Fn() -> kellu_common::Result<std::path::PathBuf>>,
     /// Seconds since the Unix epoch.
@@ -228,6 +278,7 @@ impl Services {
             }),
             list_models: Box::new(kellu_providers::catalog::list_models),
             load: Box::new(load),
+            config_file: Box::new(config::user_config_path),
             probe: Box::new(|bwrap, prlimit| {
                 kellu_sandbox::probe(bwrap, prlimit, &kellu_sandbox::SystemLayout::host())
             }),
@@ -486,6 +537,45 @@ where
             };
             models_cmd::list(&config, &query, &vault, services, out, err)
         }
+        Command::Route { action } => match action {
+            RouteAction::Show => route_cmd::show(services, out, err),
+            RouteAction::Use {
+                route,
+                entries,
+                free_first,
+            } => route_cmd::use_models(services, &route, &entries, free_first, out, err),
+            RouteAction::Reset { route } => route_cmd::reset(services, route.as_deref(), out, err),
+            RouteAction::Profile {
+                entry,
+                free,
+                paid,
+                max_out,
+                disable,
+                enable,
+            } => route_cmd::profile(
+                services,
+                &entry,
+                kellu_core::prefs::ProfileEdit {
+                    free: if free {
+                        Some(true)
+                    } else if paid {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                    max_output_tokens: max_out,
+                    enabled: if disable {
+                        Some(false)
+                    } else if enable {
+                        Some(true)
+                    } else {
+                        None
+                    },
+                },
+                out,
+                err,
+            ),
+        },
         Command::Ai { action } => match action {
             AiAction::Status => ai_cmd::status(services, out, err),
             AiAction::On => ai_cmd::on(services, out, err),
@@ -617,6 +707,10 @@ mod tests {
             build_probe: fake_builder(failing, Arc::clone(&seen_for_builder)),
             list_models: Box::new(fake_catalog),
             load: Box::new(defaults),
+            config_file: {
+                let path = flag_dir.path().join("config.toml");
+                Box::new(move || Ok(path.clone()))
+            },
             probe: Box::new(|_, _| kellu_sandbox::Probe {
                 version: Some(kellu_sandbox::FIRST_PATCHED),
                 isolation: Ok(()),
@@ -1278,5 +1372,179 @@ mod tests {
         let text = std::fs::read_to_string(state_of(&h).join(kellu_core::ledger::LEDGER_FILENAME))
             .unwrap();
         assert!(text.trim_end().ends_with("\t-\t-"), "{text}");
+    }
+
+    // ---------------------------------------------------------------- kellu route ----
+
+    fn prefs_file(h: &Harness) -> std::path::PathBuf {
+        h.flag_dir.path().join("preferences.toml")
+    }
+
+    fn route_harness() -> Harness {
+        let mut h = harness(&[], "x");
+        h.services.load = user_config(&h, "");
+        h
+    }
+
+    #[test]
+    fn route_use_saves_a_private_file_and_show_says_where_the_order_comes_from() {
+        use std::os::unix::fs::MetadataExt;
+        let h = route_harness();
+        let (code, out, err) = run_args(
+            &h,
+            &[
+                "route",
+                "use",
+                "code",
+                "google/gemini-3.5-flash-lite",
+                "groq",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            out.contains("1. google/gemini-3.5-flash-lite") && out.contains("2. groq"),
+            "{out}"
+        );
+        let mode = std::fs::metadata(prefs_file(&h)).unwrap().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+        let (code, out, _) = run_args(&h, &["route", "show"]);
+        assert_eq!(code, EXIT_OK);
+        let code_block = out.split("explain").next().unwrap();
+        assert!(code_block.contains("your choice"), "{out}");
+        assert!(
+            out.contains("general  (configuration or defaults)"),
+            "other routes are untouched: {out}"
+        );
+        assert!(out.contains("price unknown"), "unknown is not free: {out}");
+    }
+
+    #[test]
+    fn route_use_refuses_what_it_cannot_validate_and_writes_nothing() {
+        let h = route_harness();
+        for args in [
+            &["route", "use", "code", "nobody/x"][..],
+            &["route", "use", "code", "google/a b"],
+            &["route", "use", "code", "google/../x"],
+            &["route", "use", "nope", "groq"],
+            &["route", "use", "code", "groq", "groq"],
+        ] {
+            let (code, out, err) = run_args(&h, args);
+            assert_eq!(code, EXIT_ERROR, "{args:?}: {out}");
+            assert!(err.contains("error:"), "{args:?}: {err}");
+        }
+        assert!(!prefs_file(&h).exists(), "a refused change leaves no file");
+    }
+
+    #[test]
+    fn free_first_uses_what_the_person_declared_and_never_guesses() {
+        let h = route_harness();
+        let (code, _, err) = run_args(&h, &["route", "profile", "groq", "--free"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let (code, out, err) = run_args(
+            &h,
+            &["route", "use", "code", "google/x", "groq", "--free-first"],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            out.contains("1. groq") && out.contains("2. google/x"),
+            "the declared free one goes first: {out}"
+        );
+        let (_, shown, _) = run_args(&h, &["route", "show"]);
+        assert!(shown.contains("free ones first"), "{shown}");
+        assert!(shown.contains("[free,"), "{shown}");
+    }
+
+    #[test]
+    fn profiles_validate_their_input_and_can_disable_without_emptying_a_route() {
+        let h = route_harness();
+        let (code, _, err) = run_args(&h, &["route", "profile", "groq"]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err.contains("nothing to change"), "{err}");
+        for args in [
+            &["route", "profile", "groq", "--max-out", "0"][..],
+            &["route", "profile", "nobody", "--free"],
+            &["route", "profile", "groq", "--max-out", "99999999999"],
+        ] {
+            let (code, _, _) = run_args(&h, args);
+            assert_ne!(code, EXIT_OK, "{args:?}");
+        }
+        assert!(!prefs_file(&h).exists());
+        let (code, _, _) = run_args(&h, &["route", "profile", "groq", "--free", "--paid"]);
+        assert_ne!(code, EXIT_OK, "contradictory flags are refused");
+
+        let (code, _, err) = run_args(&h, &["route", "profile", "groq", "--disable"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let (_, shown, _) = run_args(&h, &["route", "show"]);
+        assert!(shown.contains("disabled: groq"), "{shown}");
+        assert!(
+            !shown.contains("groq  "),
+            "a disabled entry is not in any chain: {shown}"
+        );
+        // Disabling the only entry of a route is refused and the file keeps its last good state.
+        let (code, _, _) = run_args(&h, &["route", "use", "code", "google/x"]);
+        assert_eq!(code, EXIT_OK);
+        let before = std::fs::read(prefs_file(&h)).unwrap();
+        let (code, _, err) = run_args(&h, &["route", "profile", "google/x", "--disable"]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(
+            err.contains("every provider of this route is disabled"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(prefs_file(&h)).unwrap(), before);
+    }
+
+    #[test]
+    fn reset_goes_back_to_the_defaults_and_says_when_there_was_nothing() {
+        let h = route_harness();
+        let (_, out, _) = run_args(&h, &["route", "reset"]);
+        assert!(out.contains("nothing to reset"), "{out}");
+        run_args(&h, &["route", "use", "code", "groq"]);
+        run_args(&h, &["route", "use", "explain", "groq"]);
+        let (code, out, _) = run_args(&h, &["route", "reset", "code"]);
+        assert_eq!(code, EXIT_OK);
+        assert!(out.contains("removed"), "{out}");
+        let (_, shown, _) = run_args(&h, &["route", "show"]);
+        assert!(
+            shown.contains("code  (configuration or defaults)"),
+            "{shown}"
+        );
+        assert!(shown.contains("explain  (your choice)"), "{shown}");
+        let (code, _, _) = run_args(&h, &["route", "reset", "nope"]);
+        assert_eq!(code, EXIT_ERROR);
+        let (_, out, _) = run_args(&h, &["route", "reset"]);
+        assert!(out.contains("removed"), "{out}");
+    }
+
+    #[test]
+    fn model_entries_are_not_listed_twice_but_can_be_asked_for_by_name() {
+        let h = route_harness();
+        run_args(&h, &["route", "use", "code", "groq/other-model", "google"]);
+        let (_, all, _) = run_args(&h, &["models"]);
+        assert!(!all.contains("groq/other-model: "), "{all}");
+        let (_, one, _) = run_args(&h, &["models", "groq/other-model"]);
+        assert!(one.contains("groq/other-model: 7 model(s)"), "{one}");
+        let (_, tested, _) = run_args(&h, &["providers", "test"]);
+        assert!(!tested.contains("groq/other-model"), "{tested}");
+        let (_, named, _) = run_args(&h, &["providers", "test", "groq/other-model"]);
+        assert!(named.contains("groq/other-model"), "{named}");
+    }
+
+    #[test]
+    fn a_symlinked_or_loose_preferences_file_is_refused_and_its_target_left_alone() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let h = route_harness();
+        let outside = h.flag_dir.path().join("outside.toml");
+        std::fs::write(&outside, "keep").unwrap();
+        symlink(&outside, prefs_file(&h)).unwrap();
+        let (code, _, err) = run_args(&h, &["route", "use", "code", "groq"]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        std::fs::remove_file(prefs_file(&h)).unwrap();
+        std::fs::write(prefs_file(&h), "").unwrap();
+        std::fs::set_permissions(prefs_file(&h), std::fs::Permissions::from_mode(0o666)).unwrap();
+        let (code, _, err) = run_args(&h, &["route", "use", "code", "groq"]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err.contains("writable by group or others"), "{err}");
     }
 }

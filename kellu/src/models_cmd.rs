@@ -260,7 +260,12 @@ pub fn list(
             );
             return EXIT_ERROR;
         }
-        None => config.providers().keys().map(String::as_str).collect(),
+        None => config
+            .providers()
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !config.is_derived(name))
+            .collect(),
     };
     let lookup = key_lookup(vault);
     let redactor = PatternRedactor::new();

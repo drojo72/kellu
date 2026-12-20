@@ -4,7 +4,7 @@ resolver = "3"
 members = ["crates/*", "kellu"]
 
 [workspace.package]
-version = "0.2.0-dev.7"
+version = "0.2.0-dev.8"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"
@@ -13,20 +13,20 @@ authors = ["<copyright holder>"]
 
 [workspace.dependencies]
 # Internal crates (path dependencies). Layer rules are enforced by kellu/tests/architecture.rs.
-kellu-common = { path = "crates/kellu-common", version = "0.2.0-dev.7" }
-kellu-security = { path = "crates/kellu-security", version = "0.2.0-dev.7" }
-kellu-sandbox = { path = "crates/kellu-sandbox", version = "0.2.0-dev.7" }
-kellu-tools = { path = "crates/kellu-tools", version = "0.2.0-dev.7" }
-kellu-providers = { path = "crates/kellu-providers", version = "0.2.0-dev.7" }
-kellu-core = { path = "crates/kellu-core", version = "0.2.0-dev.7" }
-kellu-frontends = { path = "crates/kellu-frontends", version = "0.2.0-dev.7" }
+kellu-common = { path = "crates/kellu-common", version = "0.2.0-dev.8" }
+kellu-security = { path = "crates/kellu-security", version = "0.2.0-dev.8" }
+kellu-sandbox = { path = "crates/kellu-sandbox", version = "0.2.0-dev.8" }
+kellu-tools = { path = "crates/kellu-tools", version = "0.2.0-dev.8" }
+kellu-providers = { path = "crates/kellu-providers", version = "0.2.0-dev.8" }
+kellu-core = { path = "crates/kellu-core", version = "0.2.0-dev.8" }
+kellu-frontends = { path = "crates/kellu-frontends", version = "0.2.0-dev.8" }
 
 # External crates. Every entry needs a one-line justification here.
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] } # CLI parsing
 rustix = { version = "1", default-features = false, features = ["std", "fs", "process", "stdio", "termios"] } # safe syscall API: O_NOFOLLOW flags, getuid, errno
 thiserror = "2" # error enums
 http = { version = "1", default-features = false, features = ["std"] } # URI parser for endpoint validation; the HTTP client chosen in M2 must parse the same way (verify then)
-toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] } # configuration files, read as a table and validated by hand so errors never echo values
+toml = { version = "1", default-features = false, features = ["std", "parse", "display", "serde"] } # configuration files, read as a table and validated by hand so errors never echo values
 log = "0.4" # logging facade; the sink is our own private writer
 tempfile = "3" # dev only: private temp dirs in tests
 serde_json = "1" # provider payloads: built and parsed as `Value`, never through `serde` derive (also parses `cargo metadata` in the architecture test)

@@ -236,6 +236,44 @@ pub fn read_trusted_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>>
     Ok(Some(bytes))
 }
 
+/// Replace `path` with `bytes` as one step: the content goes to a new private file next to it,
+/// is flushed, and is renamed over the target, so a reader (or a crash) sees the old file or the
+/// new one, never half of it. The parent directory is created private if missing. A symlink at
+/// `path` is replaced by the file, never followed.
+///
+/// # Errors
+///
+/// [`KelluError::Security`] when the parent is unsafe or a leftover temporary file is a symlink;
+/// [`KelluError::Io`] for anything else, including a leftover temporary file from a crashed
+/// write (remove it by hand).
+pub fn replace_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            KelluError::security(format!("{} has no parent directory", path.display()))
+        })?;
+    ensure_private_dir(parent)?;
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| KelluError::security(format!("{} has no file name", path.display())))?
+        .to_os_string();
+    name.push(".tmp");
+    let temporary = parent.join(name);
+    let mut file = open_private_append(&temporary, true)?;
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| KelluError::io(&temporary, e))
+        .and_then(|()| std::fs::rename(&temporary, path).map_err(|e| KelluError::io(path, e)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
 /// Create `path` with mode 0600 if needed (tightening permissions) and verify it.
 ///
 /// # Errors
@@ -254,6 +292,38 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn replacing_a_private_file_is_whole_private_and_never_follows_a_symlink() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("sub").join("prefs.toml");
+        replace_private_file(&target, b"one").unwrap();
+        replace_private_file(&target, b"two").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"two");
+        let mode = fs::metadata(&target).unwrap().mode() & PERMISSION_BITS;
+        assert_eq!(mode, PRIVATE_FILE_MODE);
+        assert!(!dir.path().join("sub").join("prefs.toml.tmp").exists());
+
+        // A symlink at the target is replaced, and what it pointed at is left alone.
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        let link = dir.path().join("sub").join("linked.toml");
+        symlink(&outside, &link).unwrap();
+        replace_private_file(&link, b"new").unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert!(
+            !fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // A leftover symlinked temporary file is refused, not followed.
+        let stale = dir.path().join("sub").join("trap.toml.tmp");
+        symlink(&outside, &stale).unwrap();
+        assert!(replace_private_file(&dir.path().join("sub").join("trap.toml"), b"x").is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    }
 
     fn os(value: &str) -> Option<OsString> {
         Some(OsString::from(value))

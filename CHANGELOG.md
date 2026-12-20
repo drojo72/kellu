@@ -71,6 +71,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
   cache hits with the prompt tokens they did not send, and answers that came back without counts.
   `kellu config show` lists the prices and whether the record is on.
 - `[usage] ledger = true|false` (default true) keeps or stops the record.
+- **`kellu route`: choose which models serve each task.** `route show` prints, per task
+  (`general`, `code`, `explain`), the order models are tried and what is known about each (free or
+  paid or price unknown, answer limit); `route use ROUTE ENTRY... [--free-first]` sets the chain;
+  `route reset [ROUTE]` goes back to `config.toml` and the defaults; `route profile ENTRY [--free |
+  --paid] [--max-out TOKENS] [--disable | --enable]` records what you know about a model. An entry
+  is a provider (`groq`) or a model of one (`google/gemini-3.5-flash-lite`: same endpoint and key,
+  another model, counted apart in `kellu usage`). The same can be written by hand in `config.toml`
+  (`[routing.X] free_first = true`, `[models."google/x"]`).
+  - **Free is what you declare** (`--free`, or a price of zero), never a guess; no price is
+    "unknown", not free. `free_first` moves the free entries to the front and keeps the written
+    order inside each group.
+  - **Viable is decided per request**: an entry whose declared answer limit is below the tokens the
+    request asks for is skipped without a call and the failure says why.
+  - Choices live in `preferences.toml` next to `config.toml` (private, replaced whole, never half
+    written; refused if a symlink or writable by others) and win over `config.toml`. A change is
+    validated as the whole configuration it would produce before anything is written. Nothing here
+    talks to a service. `kellu models` and `providers test` without a name skip model entries.
+  - `toml` gains its `display` feature (no new crate) to write the file.
 - **`kellu models --type KIND` and `--free`.** Models are classified as text, image, video, speech,
   music, embedding or safety (guard) models: by the modalities OpenRouter declares, otherwise by a
   hint in the id (only a hint; `unknown` is shown as such and treated as text). `--type` picks one

@@ -196,6 +196,9 @@ struct Attempts<'a> {
     clock: Clock,
     deadline: f64,
     needs_tools: bool,
+    config: &'a Config,
+    /// The answer size asked for, when the request sets one.
+    max_tokens: Option<u32>,
 }
 
 impl<'a> Attempts<'a> {
@@ -207,6 +210,21 @@ impl<'a> Attempts<'a> {
             };
             if self.needs_tools && !provider.supports_tools() {
                 failures.push(failure(name, 0, "does not support tool calling", false));
+                continue;
+            }
+            if let (Some(asked), Some(cap)) = (
+                self.max_tokens,
+                self.config
+                    .profile(name)
+                    .and_then(|profile| profile.max_output_tokens),
+            ) && asked > cap
+            {
+                failures.push(failure(
+                    name,
+                    0,
+                    &format!("answers are capped at {cap} tokens and {asked} were asked for"),
+                    false,
+                ));
                 continue;
             }
             if (self.clock)() >= self.deadline {
@@ -353,6 +371,8 @@ impl Router {
             clock: Arc::clone(&self.clock),
             deadline: (self.clock)() + self.config.router().total_timeout_s,
             needs_tools: !request.tools.is_empty(),
+            config: &self.config,
+            max_tokens: request.max_tokens,
         }
     }
 

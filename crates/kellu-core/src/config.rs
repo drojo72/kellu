@@ -11,7 +11,7 @@
 //! * The TOML is read as a plain table and validated by hand, so every error names the exact key
 //!   and never echoes a value (a secret pasted into the wrong place must not end up in an error).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
@@ -42,6 +42,7 @@ const TOP_KEYS: &[&str] = &[
     "lsp",
     "ai",
     "usage",
+    "models",
 ];
 const PROVIDER_KEYS: &[&str] = &[
     "kind",
@@ -57,7 +58,17 @@ const USAGE_KEYS: &[&str] = &["ledger"];
 /// Highest price accepted, per million tokens, in the service's own unit. Anything above is a typo.
 const MAX_PRICE: f64 = 1_000_000.0;
 const MAX_UNIT_LEN: usize = 12;
-const ROUTE_KEYS: &[&str] = &["primary", "backup"];
+const ROUTE_KEYS: &[&str] = &["primary", "backup", "free_first"];
+const PROFILE_KEYS: &[&str] = &[
+    "free",
+    "enabled",
+    "max_output_tokens",
+    "price_unit",
+    "price_input_per_mtok",
+    "price_output_per_mtok",
+];
+/// Largest answer cap a profile may declare (a larger figure is a typo).
+const MAX_DECLARED_TOKENS: i64 = 10_000_000;
 const ROUTER_KEYS: &[&str] = &["total_timeout_s"];
 const LOGGING_KEYS: &[&str] = &["level", "max_bytes", "backups"];
 const SESSIONS_KEYS: &[&str] = &["enabled", "max_entry_chars"];
@@ -84,6 +95,7 @@ const SECRET_SUFFIXES: &[&str] = &["_api_key", "_apikey", "_token", "_secret", "
 pub struct Route {
     primary: String,
     backup: Vec<String>,
+    free_first: bool,
 }
 
 impl Route {
@@ -91,6 +103,12 @@ impl Route {
     #[must_use]
     pub fn primary(&self) -> &str {
         &self.primary
+    }
+
+    /// Whether the free entries were moved to the front when the chain was built.
+    #[must_use]
+    pub fn free_first(&self) -> bool {
+        self.free_first
     }
 
     /// Providers to try, in order, after the primary one.
@@ -103,6 +121,18 @@ impl Route {
     pub fn chain(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.primary.as_str()).chain(self.backup.iter().map(String::as_str))
     }
+}
+
+/// What the user says about one provider or one `provider/model` entry (`[models."..."]`). Kellu
+/// never guesses these: they come from the person or from their own pricing page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile {
+    /// Declared free to use; `None` falls back to a price of zero, if one is set.
+    pub free: Option<bool>,
+    /// Out of every route when false (default true).
+    pub enabled: bool,
+    /// Largest answer the entry can give: a request for more skips it.
+    pub max_output_tokens: Option<u32>,
 }
 
 /// Limits for the provider router.
@@ -197,6 +227,8 @@ pub struct Config {
     ai: AiConfig,
     usage: UsageConfig,
     prices: BTreeMap<String, Price>,
+    profiles: BTreeMap<String, Profile>,
+    derived: BTreeSet<String>,
     source: Option<PathBuf>,
 }
 
@@ -266,6 +298,41 @@ impl Config {
     #[must_use]
     pub fn price(&self, name: &str) -> Option<&Price> {
         self.prices.get(name)
+    }
+
+    /// The declared profile of a provider or `provider/model` entry, if any.
+    #[must_use]
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles.get(name)
+    }
+
+    /// Whether `name` is a `provider/model` entry made from a route, not a provider of its own.
+    #[must_use]
+    pub fn is_derived(&self, name: &str) -> bool {
+        self.derived.contains(name)
+    }
+
+    /// Entries (providers or `provider/model`) declared out of every route, sorted.
+    #[must_use]
+    pub fn disabled(&self) -> Vec<&str> {
+        self.profiles
+            .iter()
+            .filter(|(_, profile)| !profile.enabled)
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// Whether the entry is free: what the profile declares, else a price of zero. Unknown is
+    /// not free.
+    #[must_use]
+    pub fn is_free(&self, name: &str) -> bool {
+        match self.profiles.get(name).and_then(|p| p.free) {
+            Some(declared) => declared,
+            None => self
+                .prices
+                .get(name)
+                .is_some_and(|p| p.input_per_mtok == 0.0 && p.output_per_mtok == 0.0),
+        }
     }
 
     /// The user file that was applied, if there was one.
@@ -571,6 +638,136 @@ fn parse_price(table: &Table, location: &str) -> Result<Option<Price>> {
     }))
 }
 
+/// The provider and the model of a `provider/model` entry, when it has that shape.
+fn split_entry(entry: &str) -> Option<(&str, &str)> {
+    entry.split_once('/')
+}
+
+/// The chain entries a route table names (only well-formed strings: the route parser reports the
+/// rest).
+fn route_entries(raw: &Value) -> Vec<&str> {
+    let Some(table) = raw.as_table() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<&str> = table
+        .get("primary")
+        .and_then(Value::as_str)
+        .into_iter()
+        .collect();
+    if let Some(Value::Array(items)) = table.get("backup") {
+        entries.extend(items.iter().filter_map(Value::as_str));
+    }
+    entries
+}
+
+/// A `provider/model` entry: the provider's endpoint and key, another model. It is a provider of
+/// its own for the router, so its usage and failures are counted apart.
+fn derive_provider(
+    entry: &str,
+    location: &str,
+    base: &BTreeMap<String, ProviderConfig>,
+) -> Result<ProviderConfig> {
+    let (provider, model) =
+        split_entry(entry).ok_or_else(|| error_at(location, "expected `provider/model`"))?;
+    let template = base.get(provider).ok_or_else(|| {
+        error_at(
+            location,
+            format!("unknown provider {:?} in {:?}", show(provider), show(entry)),
+        )
+    })?;
+    if !kellu_providers::catalog::valid_id(model) {
+        return Err(error_at(
+            location,
+            format!("{:?} is not a plain model id", show(model)),
+        ));
+    }
+    Ok(ProviderConfig {
+        name: entry.to_owned(),
+        model: model.to_owned(),
+        ..template.clone()
+    })
+}
+
+fn parse_profile(
+    name: &str,
+    raw: &Value,
+    base: &BTreeMap<String, ProviderConfig>,
+) -> Result<(Profile, Option<Price>)> {
+    let location = format!("models.{}", show(name));
+    let table = as_table(raw, &location)?;
+    check_keys(table, PROFILE_KEYS, &location)?;
+    // The key must name a provider or a `provider/model` of one: a typo is an error, not a
+    // silently ignored profile.
+    let known = if split_entry(name).is_some() {
+        derive_provider(name, &location, base).map(drop)
+    } else if base.contains_key(name) {
+        Ok(())
+    } else {
+        Err(error_at(&location, "unknown provider"))
+    };
+    known?;
+    let optional_bool = |key: &str| -> Result<Option<bool>> {
+        match table.get(key) {
+            None => Ok(None),
+            Some(Value::Boolean(flag)) => Ok(Some(*flag)),
+            Some(_) => Err(error_at(
+                &format!("{location}.{key}"),
+                "expected true or false",
+            )),
+        }
+    };
+    let max_output_tokens = match table.get("max_output_tokens") {
+        None => None,
+        Some(_) => Some(
+            u32::try_from(get_int(
+                table,
+                "max_output_tokens",
+                &location,
+                1,
+                MAX_DECLARED_TOKENS,
+            )?)
+            .unwrap_or(u32::MAX),
+        ),
+    };
+    let profile = Profile {
+        free: optional_bool("free")?,
+        enabled: optional_bool("enabled")?.unwrap_or(true),
+        max_output_tokens,
+    };
+    Ok((profile, parse_price(table, &location)?))
+}
+
+/// Drop disabled entries and, when asked, put the free ones first (the order inside each group is
+/// the one written). An empty chain is an error: a route that cannot answer must say so.
+fn finish_route(
+    name: &str,
+    route: Route,
+    free_first: bool,
+    is_enabled: &dyn Fn(&str) -> bool,
+    is_free: &dyn Fn(&str) -> bool,
+) -> Result<Route> {
+    let mut chain: Vec<String> = route
+        .chain()
+        .filter(|entry| is_enabled(entry))
+        .map(str::to_owned)
+        .collect();
+    if free_first {
+        chain.sort_by_key(|entry| !is_free(entry));
+    }
+    if chain.is_empty() {
+        return Err(error_at(
+            &format!("routing.{name}"),
+            "every provider of this route is disabled",
+        ));
+    }
+    let primary = chain.remove(0);
+    Ok(Route {
+        primary,
+        backup: chain,
+        free_first,
+    })
+}
+
 fn parse_route(
     name: &str,
     raw: &Value,
@@ -579,6 +776,14 @@ fn parse_route(
     let location = format!("routing.{}", check_name(name, "routing")?);
     let table = as_table(raw, &location)?;
     check_keys(table, ROUTE_KEYS, &location)?;
+    if let Some(value) = table.get("free_first")
+        && !value.is_bool()
+    {
+        return Err(error_at(
+            &format!("{location}.free_first"),
+            "expected true or false",
+        ));
+    }
     let primary = get_str(table, "primary", &location)?.to_owned();
     let backup = match table.get("backup") {
         None => Vec::new(),
@@ -599,7 +804,11 @@ fn parse_route(
             ));
         }
     };
-    let route = Route { primary, backup };
+    let route = Route {
+        primary,
+        backup,
+        free_first: false,
+    };
     let unknown: Vec<String> = route
         .chain()
         .filter(|item| !providers.contains_key(*item))
@@ -655,10 +864,55 @@ pub fn parse_config(
         return Err(error_at("providers", "at least one provider is required"));
     }
 
-    let routing = section(&merged, "routing")?
-        .unwrap_or(&empty)
+    // Profiles first (they may carry prices), then the `provider/model` entries the routes use.
+    let mut profiles = BTreeMap::new();
+    for (name, raw) in section(&merged, "models")?.unwrap_or(&empty) {
+        let (profile, price) = parse_profile(name, raw, &providers)?;
+        if let Some(price) = price {
+            prices.insert(name.clone(), price);
+        }
+        profiles.insert(name.clone(), profile);
+    }
+    let routing_raw = section(&merged, "routing")?.unwrap_or(&empty);
+    let mut derived = BTreeSet::new();
+    let base = providers.clone();
+    for entry in routing_raw.values().flat_map(route_entries) {
+        if split_entry(entry).is_none() || derived.contains(entry) {
+            continue;
+        }
+        let provider = derive_provider(entry, "routing", &base)?;
+        if !prices.contains_key(entry)
+            && let Some((name, model)) = split_entry(entry)
+            && base.get(name).is_some_and(|b| b.model == model)
+            && let Some(price) = prices.get(name).cloned()
+        {
+            prices.insert(entry.to_owned(), price);
+        }
+        derived.insert(entry.to_owned());
+        providers.insert(entry.to_owned(), provider);
+    }
+
+    let enabled = |entry: &str| profiles.get(entry).is_none_or(|p| p.enabled);
+    let free = |entry: &str| match profiles.get(entry).and_then(|p| p.free) {
+        Some(declared) => declared,
+        None => prices
+            .get(entry)
+            .is_some_and(|p| p.input_per_mtok == 0.0 && p.output_per_mtok == 0.0),
+    };
+    let routing = routing_raw
         .iter()
-        .map(|(name, raw)| Ok((name.clone(), parse_route(name, raw, &providers)?)))
+        .map(|(name, raw)| {
+            let route = parse_route(name, raw, &providers)?;
+            let free_first = raw
+                .as_table()
+                .and_then(|t| t.get("free_first"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok((
+                name.clone(),
+                finish_route(name, route, free_first, &enabled, &free)?,
+            ))
+        })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let fallback = routing.get(FALLBACK_ROUTE).cloned().ok_or_else(|| {
         error_at(
@@ -734,6 +988,8 @@ pub fn parse_config(
         ai,
         usage,
         prices,
+        profiles,
+        derived,
         source,
     })
 }
@@ -801,9 +1057,49 @@ pub fn load_config(user_file: Option<&Path>) -> Result<Config> {
         Some(path) => path.to_path_buf(),
         None => user_config_path()?,
     };
-    let user = read_user_file(&path)?;
-    let source = user.is_some().then_some(path);
-    parse_config(&load_defaults()?, user.as_ref(), source)
+    let preferences = read_preferences(&preferences_path(&path))?;
+    layered(&path, &preferences)
+}
+
+/// Defaults, then the user file at `path`, then `preferences` (the choices `kellu models use`
+/// writes: the last thing the person did wins over a hand-written file).
+fn layered(path: &Path, preferences: &Table) -> Result<Config> {
+    let user = read_user_file(path)?;
+    let source = (user.is_some() || !preferences.is_empty()).then(|| path.to_path_buf());
+    let merged = match user {
+        Some(user) => deep_merge(&user, preferences),
+        None => preferences.clone(),
+    };
+    parse_config(&load_defaults()?, Some(&merged), source)
+}
+
+/// Name of the file `kellu models use` and `kellu models profile` write, next to `config.toml`.
+pub const PREFERENCES_FILENAME: &str = "preferences.toml";
+
+/// Where the preferences of the configuration file `config_file` live.
+#[must_use]
+pub fn preferences_path(config_file: &Path) -> PathBuf {
+    config_file.with_file_name(PREFERENCES_FILENAME)
+}
+
+/// Read the preferences file: empty when it does not exist; refused when it is unsafe (same rules
+/// as the configuration file).
+///
+/// # Errors
+///
+/// As [`load_config`].
+pub fn read_preferences(path: &Path) -> Result<Table> {
+    Ok(read_user_file(path)?.unwrap_or_default())
+}
+
+/// The configuration that would result from `preferences` (not yet written), so that a change is
+/// validated before it replaces the file and a bad one never lands on disk.
+///
+/// # Errors
+///
+/// As [`load_config`], for the proposed content.
+pub fn check_preferences(config_file: &Path, preferences: &Table) -> Result<Config> {
+    layered(config_file, preferences)
 }
 
 #[cfg(test)]
@@ -1504,5 +1800,238 @@ mod tests {
             error.to_string().contains("usage: unknown key(s): verbose"),
             "{error}"
         );
+    }
+
+    // ------------------------------------------------------------ model entries ----
+
+    #[test]
+    fn a_route_can_name_a_model_of_a_provider_and_keeps_its_endpoint_and_key() {
+        let config = with(
+            "[routing.code]\nprimary = \"google/gemini-3.5-flash-lite\"\nbackup = [\"groq\"]\n",
+        )
+        .unwrap();
+        let route = config.route("code");
+        assert_eq!(route.primary(), "google/gemini-3.5-flash-lite");
+        let entry = &config.providers()["google/gemini-3.5-flash-lite"];
+        let base = &config.providers()["google"];
+        assert_eq!(entry.model, "gemini-3.5-flash-lite");
+        assert_eq!(
+            (
+                &entry.base_url,
+                &entry.keyring_name,
+                entry.kind,
+                entry.timeout_s
+            ),
+            (
+                &base.base_url,
+                &base.keyring_name,
+                base.kind,
+                base.timeout_s
+            ),
+            "same service, same key: only the model changes"
+        );
+        assert!(config.is_derived("google/gemini-3.5-flash-lite"));
+        assert!(!config.is_derived("google"));
+        assert_eq!(
+            base.model, "gemini-flash-latest",
+            "the provider itself is untouched"
+        );
+    }
+
+    #[test]
+    fn an_entry_with_an_unknown_provider_or_an_unsafe_model_is_refused_without_echoing_it_raw() {
+        for bad in [
+            "nobody/x",
+            "google/",
+            "google/a b",
+            "google/../etc",
+            "google//x",
+            "google/x\\u001b[31m",
+        ] {
+            let text = format!("[routing.code]\nprimary = \"{bad}\"\n");
+            let error = message(with(&text));
+            assert!(error.contains("routing"), "{bad}: {error}");
+            assert!(
+                !error.contains('\u{1b}'),
+                "control characters are shown escaped: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_derived_entry_inherits_the_price_only_for_the_same_model() {
+        let user = "[providers.google]\nkind = \"google\"\nbase_url = \"https://example.com/v1\"\nmodel = \"m1\"\ntimeout_s = 5\nprice_unit = \"USD\"\nprice_input_per_mtok = 1\nprice_output_per_mtok = 2\n\
+                    [routing.code]\nprimary = \"google/m1\"\nbackup = [\"google/m2\"]\n";
+        let config = with(user).unwrap();
+        assert!(
+            config.price("google/m1").is_some(),
+            "same model: same price"
+        );
+        assert!(
+            config.price("google/m2").is_none(),
+            "another model's price is unknown, never borrowed"
+        );
+        let with_own = format!(
+            "{user}[models.\"google/m2\"]\nprice_unit = \"USD\"\nprice_input_per_mtok = 0\nprice_output_per_mtok = 0\n"
+        );
+        let config = with(&with_own).unwrap();
+        assert!(config.is_free("google/m2"), "a declared zero price is free");
+        assert!(!config.is_free("google/m1"));
+    }
+
+    #[test]
+    fn profiles_are_strict() {
+        for (text, needle) in [
+            ("[models.nobody]\nfree = true\n", "models.nobody"),
+            ("[models.\"nobody/x\"]\nfree = true\n", "models."),
+            ("[models.google]\nfree = \"yes\"\n", "free"),
+            ("[models.google]\nenabled = 1\n", "enabled"),
+            (
+                "[models.google]\nmax_output_tokens = 0\n",
+                "max_output_tokens",
+            ),
+            (
+                "[models.google]\nmax_output_tokens = -5\n",
+                "max_output_tokens",
+            ),
+            (
+                "[models.google]\nmax_output_tokens = 99999999999\n",
+                "max_output_tokens",
+            ),
+            ("[models.google]\nspeed = 3\n", "unknown key(s): speed"),
+            ("[models.google]\nprice_unit = \"USD\"\n", "price_"),
+        ] {
+            let error = message(with(text));
+            assert!(error.contains(needle), "{text}: {error}");
+        }
+        let error = message(with("[models.google]\napi_key = \"sk-abcdefghijklmnop\"\n"));
+        assert!(!error.contains("sk-abcdefghijklmnop"), "{error}");
+    }
+
+    #[test]
+    fn free_first_puts_the_free_ones_first_and_keeps_the_written_order_inside_each_group() {
+        let user = "[models.groq]\nfree = true\n[models.\"google/b\"]\nfree = true\n\
+                    [routing.code]\nprimary = \"google/a\"\nbackup = [\"groq\", \"openrouter\", \"google/b\"]\nfree_first = true\n";
+        let config = with(user).unwrap();
+        let chain: Vec<&str> = config.route("code").chain().collect();
+        assert_eq!(chain, ["groq", "google/b", "google/a", "openrouter"]);
+        let off = user.replace("free_first = true", "free_first = false");
+        let off_config = with(&off).unwrap();
+        let chain: Vec<&str> = off_config.route("code").chain().collect();
+        assert_eq!(chain, ["google/a", "groq", "openrouter", "google/b"]);
+        let bad = user.replace("free_first = true", "free_first = \"yes\"");
+        assert!(message(with(&bad)).contains("free_first"));
+    }
+
+    #[test]
+    fn an_unpriced_unknown_model_is_never_treated_as_free() {
+        let config = with(
+            "[routing.code]\nprimary = \"google/a\"\nbackup = [\"groq\"]\nfree_first = true\n",
+        )
+        .unwrap();
+        assert!(!config.is_free("google/a") && !config.is_free("groq"));
+        let chain: Vec<&str> = config.route("code").chain().collect();
+        assert_eq!(
+            chain,
+            ["google/a", "groq"],
+            "nothing is known free: order untouched"
+        );
+        let declared_paid = with("[models.groq]\nfree = false\nprice_unit = \"USD\"\nprice_input_per_mtok = 0\nprice_output_per_mtok = 0\n").unwrap();
+        assert!(
+            !declared_paid.is_free("groq"),
+            "the declaration beats a zero price"
+        );
+    }
+
+    #[test]
+    fn disabled_entries_leave_every_route_and_a_route_with_none_left_is_an_error() {
+        let user = "[models.groq]\nenabled = false\n[routing.general]\nprimary = \"groq\"\nbackup = [\"openrouter\"]\n";
+        let config = with(user).unwrap();
+        assert_eq!(config.route("general").primary(), "openrouter");
+        assert!(config.route("general").backup().is_empty());
+        let all =
+            "[models.groq]\nenabled = false\n[routing.general]\nprimary = \"groq\"\nbackup = []\n";
+        assert!(message(with(all)).contains("every provider of this route is disabled"));
+    }
+
+    // ------------------------------------------------------------- preferences ----
+
+    fn config_dir_with(config: &str, prefs: Option<(&str, u32)>) -> (TempDir, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let path = write_user_file(&dir, config, 0o600);
+        if let Some((text, mode)) = prefs {
+            let file = preferences_path(&path);
+            fs::write(&file, text).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        (dir, path)
+    }
+
+    #[test]
+    fn preferences_win_over_the_hand_written_file_and_the_defaults() {
+        let (_dir, path) = config_dir_with(
+            "[routing.code]\nprimary = \"groq\"\n",
+            Some((
+                "[routing.code]\nprimary = \"google/x\"\nbackup = []\nfree_first = false\n",
+                0o600,
+            )),
+        );
+        let config = load_config(Some(&path)).unwrap();
+        assert_eq!(config.route("code").primary(), "google/x");
+        assert!(config.route("code").backup().is_empty());
+        assert_eq!(
+            config.route("general").primary(),
+            "gemma_direct",
+            "routes without a preference are untouched"
+        );
+    }
+
+    #[test]
+    fn unsafe_preferences_are_refused_like_an_unsafe_configuration() {
+        let (_dir, path) =
+            config_dir_with("", Some(("[routing.code]\nprimary = \"groq\"\n", 0o666)));
+        let error = load_config(Some(&path)).unwrap_err();
+        assert!(
+            error.to_string().contains("writable by group or others"),
+            "{error}"
+        );
+
+        let (dir, path) = config_dir_with("", None);
+        let real = dir.path().join("real.toml");
+        fs::write(&real, "[routing.code]\nprimary = \"groq\"\n").unwrap();
+        symlink(&real, preferences_path(&path)).unwrap();
+        assert!(
+            load_config(Some(&path)).is_err(),
+            "a symlinked preferences file is refused"
+        );
+
+        let (_dir, path) = config_dir_with(
+            "",
+            Some(("[routing.code]\nprimary = \"groq\"\nspeed = 1\n", 0o600)),
+        );
+        assert!(message(load_config(Some(&path))).contains("unknown key(s): speed"));
+    }
+
+    #[test]
+    fn a_proposed_preference_is_checked_without_touching_the_disk() {
+        let (dir, path) = config_dir_with("", None);
+        let mut proposed = Table::new();
+        crate::prefs::set_route(
+            &mut proposed,
+            "code",
+            &["google/gemini-3.5-flash-lite".to_owned()],
+            true,
+        );
+        let config = check_preferences(&path, &proposed).unwrap();
+        assert_eq!(
+            config.route("code").primary(),
+            "google/gemini-3.5-flash-lite"
+        );
+        assert!(!preferences_path(&path).exists());
+
+        let mut bad = Table::new();
+        crate::prefs::set_route(&mut bad, "code", &["nobody/x".to_owned()], false);
+        assert!(check_preferences(&path, &bad).is_err());
+        drop(dir);
     }
 }
