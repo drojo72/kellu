@@ -63,6 +63,7 @@ const PROFILE_KEYS: &[&str] = &[
     "free",
     "enabled",
     "max_output_tokens",
+    "timeout_s",
     "price_unit",
     "price_input_per_mtok",
     "price_output_per_mtok",
@@ -133,6 +134,9 @@ pub struct Profile {
     pub enabled: bool,
     /// Largest answer the entry can give: a request for more skips it.
     pub max_output_tokens: Option<u32>,
+    /// Seconds to wait for this entry (a model that thinks first needs longer than the provider's
+    /// default); `None` keeps the provider's own.
+    pub timeout_s: Option<u32>,
 }
 
 /// Limits for the provider router.
@@ -729,10 +733,17 @@ fn parse_profile(
             .unwrap_or(u32::MAX),
         ),
     };
+    let timeout_s = match table.get("timeout_s") {
+        None => None,
+        Some(_) => {
+            Some(u32::try_from(get_int(table, "timeout_s", &location, 1, 300)?).unwrap_or(300))
+        }
+    };
     let profile = Profile {
         free: optional_bool("free")?,
         enabled: optional_bool("enabled")?.unwrap_or(true),
         max_output_tokens,
+        timeout_s,
     };
     Ok((profile, parse_price(table, &location)?))
 }
@@ -890,6 +901,12 @@ pub fn parse_config(
         }
         derived.insert(entry.to_owned());
         providers.insert(entry.to_owned(), provider);
+    }
+
+    for (name, profile) in &profiles {
+        if let (Some(seconds), Some(provider)) = (profile.timeout_s, providers.get_mut(name)) {
+            provider.timeout_s = f64::from(seconds);
+        }
     }
 
     let enabled = |entry: &str| profiles.get(entry).is_none_or(|p| p.enabled);
@@ -2033,5 +2050,21 @@ mod tests {
         crate::prefs::set_route(&mut bad, "code", &["nobody/x".to_owned()], false);
         assert!(check_preferences(&path, &bad).is_err());
         drop(dir);
+    }
+
+    #[test]
+    fn a_profile_timeout_applies_to_its_entry_only_and_is_bounded() {
+        let user = "[models.\"google/slow\"]\ntimeout_s = 120\n[routing.code]\nprimary = \"google/slow\"\nbackup = [\"google/fast\", \"groq\"]\n";
+        let config = with(user).unwrap();
+        assert_eq!(config.providers()["google/slow"].timeout_s, 120.0);
+        assert_eq!(
+            config.providers()["google/fast"].timeout_s,
+            config.providers()["google"].timeout_s,
+            "the others keep the provider's own"
+        );
+        for bad in ["0", "301", "-1", "\"60\"", "1.5"] {
+            let text = format!("[models.groq]\ntimeout_s = {bad}\n");
+            assert!(message(with(&text)).contains("timeout_s"), "{bad}");
+        }
     }
 }

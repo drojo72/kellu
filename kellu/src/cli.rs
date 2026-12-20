@@ -127,6 +127,16 @@ enum ProvidersAction {
     Test {
         /// Provider name from the configuration
         name: Option<String>,
+        /// Ask this instead of the one-word probe (a longer question shows a slow or thinking
+        /// model at work); the start of the answer is printed
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Answer size to allow, in tokens (default 8; thinking models need far more)
+        #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..=8192))]
+        max_out: Option<u32>,
+        /// Seconds to wait (default: the provider's own)
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(1..=300))]
+        timeout: Option<u32>,
     },
 }
 
@@ -163,6 +173,9 @@ enum RouteAction {
         /// The largest answer it gives, in tokens: a request for more skips it
         #[arg(long, value_name = "TOKENS")]
         max_out: Option<u32>,
+        /// Seconds to wait for it: models that think first need longer than the provider's default
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(1..=300))]
+        timeout: Option<u32>,
         /// Take it out of every route
         #[arg(long, conflicts_with = "enable")]
         disable: bool,
@@ -489,7 +502,13 @@ where
             }
         }
         Command::Providers {
-            action: ProvidersAction::Test { name },
+            action:
+                ProvidersAction::Test {
+                    name,
+                    prompt,
+                    max_out,
+                    timeout,
+                },
         } => {
             let config = match (services.load)() {
                 Ok(config) => config,
@@ -505,7 +524,12 @@ where
                     return EXIT_ERROR;
                 }
             };
-            providers_cmd::test(&config, name.as_deref(), &vault, services, out, err)
+            let probe = providers_cmd::Probe {
+                prompt: prompt.as_deref(),
+                max_out,
+                timeout,
+            };
+            providers_cmd::test(&config, name.as_deref(), &probe, &vault, services, out, err)
         }
         Command::Models {
             name,
@@ -550,6 +574,7 @@ where
                 free,
                 paid,
                 max_out,
+                timeout,
                 disable,
                 enable,
             } => route_cmd::profile(
@@ -564,6 +589,7 @@ where
                         None
                     },
                     max_output_tokens: max_out,
+                    timeout_s: timeout,
                     enabled: if disable {
                         Some(false)
                     } else if enable {
@@ -1527,6 +1553,77 @@ mod tests {
         assert!(!tested.contains("groq/other-model"), "{tested}");
         let (_, named, _) = run_args(&h, &["providers", "test", "groq/other-model"]);
         assert!(named.contains("groq/other-model"), "{named}");
+    }
+
+    #[test]
+    fn a_probe_with_a_real_question_shows_the_answer_and_honours_the_timeout() {
+        let h = route_harness();
+        let (code, out, err) = run_args(
+            &h,
+            &[
+                "providers",
+                "test",
+                "groq",
+                "--prompt",
+                "Explain borrowing",
+                "--max-out",
+                "512",
+                "--timeout",
+                "7",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            err.contains("up to 7s"),
+            "the timeout given is the one used: {err}"
+        );
+        assert!(
+            out.contains("stopped: ?; tokens in/out: ?/?") && out.contains("answer: ok"),
+            "{out}"
+        );
+        let (_, plain, _) = run_args(&h, &["providers", "test", "groq"]);
+        assert!(
+            !plain.contains("answer:"),
+            "the default probe prints no answer: {plain}"
+        );
+    }
+
+    #[test]
+    fn a_probe_question_needs_a_name_text_and_a_sane_size() {
+        let h = route_harness();
+        let (code, _, err) = run_args(&h, &["providers", "test", "--prompt", "hi"]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err.contains("needs a provider name"), "{err}");
+        let (code, _, err) = run_args(&h, &["providers", "test", "groq", "--prompt", "  "]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err.contains("--prompt must have text"), "{err}");
+        let long = "x".repeat(4001);
+        let (code, _, _) = run_args(&h, &["providers", "test", "groq", "--prompt", &long]);
+        assert_eq!(code, EXIT_ERROR);
+        for flag in [
+            ["--timeout", "0"],
+            ["--timeout", "301"],
+            ["--max-out", "0"],
+            ["--max-out", "9000"],
+        ] {
+            let (code, _, _) = run_args(&h, &["providers", "test", "groq", flag[0], flag[1]]);
+            assert_ne!(code, EXIT_OK, "{flag:?}");
+        }
+    }
+
+    #[test]
+    fn a_profile_timeout_is_shown_in_route_show() {
+        let h = route_harness();
+        run_args(&h, &["route", "use", "explain", "google/x", "groq"]);
+        let (code, _, err) = run_args(&h, &["route", "profile", "google/x", "--timeout", "120"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let (_, shown, _) = run_args(&h, &["route", "show"]);
+        assert!(
+            shown.contains("google/x") && shown.contains("waits 120s"),
+            "{shown}"
+        );
+        let (code, _, _) = run_args(&h, &["route", "profile", "google/x", "--timeout", "0"]);
+        assert_ne!(code, EXIT_OK);
     }
 
     #[test]

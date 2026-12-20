@@ -43,7 +43,13 @@ fn describe(config: &Config, name: &str) -> String {
             || "answer limit unknown".to_owned(),
             |cap| format!("answers up to {}", tokens(cap)),
         );
-    format!("{name:<34} {model}  [{cost}, {cap}]")
+    let wait = config
+        .providers()
+        .get(name)
+        .map_or(String::new(), |provider| {
+            format!(", waits {:.0}s", provider.timeout_s)
+        });
+    format!("{name:<34} {model}  [{cost}, {cap}{wait}]")
 }
 
 fn load_config(services: &Services, err: &mut dyn Write) -> Option<Config> {

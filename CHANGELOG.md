@@ -71,6 +71,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
   cache hits with the prompt tokens they did not send, and answers that came back without counts.
   `kellu config show` lists the prices and whether the record is on.
 - `[usage] ledger = true|false` (default true) keeps or stops the record.
+- **Slow (thinking) models.** `kellu route profile ENTRY --timeout SECONDS` (or `timeout_s` under
+  `[models."provider/model"]`, 1 to 300) sets how long Kellu waits for that entry alone; the rest
+  keep the provider's. `kellu providers test NAME --prompt TEXT [--max-out N] [--timeout S]` asks a
+  real question (needs a name: it spends tokens) and prints how it stopped, the token counts and
+  the start of the answer, so a model that thinks first can be seen working. The default one-word
+  probe allows 8 answer tokens, which a thinking model can spend before it says anything.
 - **`kellu route`: choose which models serve each task.** `route show` prints, per task
   (`general`, `code`, `explain`), the order models are tried and what is known about each (free or
   paid or price unknown, answer limit); `route use ROUTE ENTRY... [--free-first]` sets the chain;

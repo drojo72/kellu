@@ -13,6 +13,8 @@ pub struct ProfileEdit {
     pub free: Option<bool>,
     /// The largest answer the entry gives.
     pub max_output_tokens: Option<u32>,
+    /// Seconds to wait for the entry.
+    pub timeout_s: Option<u32>,
     /// Taken out of (`false`) or back into (`true`) every route.
     pub enabled: Option<bool>,
 }
@@ -83,6 +85,9 @@ pub fn set_profile(preferences: &mut Table, entry: &str, edit: ProfileEdit) {
             Value::Integer(i64::from(tokens)),
         );
     }
+    if let Some(seconds) = edit.timeout_s {
+        profile.insert("timeout_s".to_owned(), Value::Integer(i64::from(seconds)));
+    }
     if let Some(enabled) = edit.enabled {
         profile.insert("enabled".to_owned(), Value::Boolean(enabled));
     }
@@ -138,6 +143,7 @@ mod tests {
             ProfileEdit {
                 free: Some(true),
                 max_output_tokens: Some(8192),
+                timeout_s: Some(90),
                 enabled: None,
             },
         );
@@ -153,6 +159,7 @@ mod tests {
         assert!(
             text.contains("free = true")
                 && text.contains("max_output_tokens = 8192")
+                && text.contains("timeout_s = 90")
                 && text.contains("enabled = false"),
             "{text}"
         );
